@@ -562,8 +562,11 @@ def make_handler(tabs: Tabs, worker: Worker):
             if not session:
                 return self._send(400, {"error": "no PDF open"})
             if u.path == "/api/external":
-                # Open the current PDF in the system's default PDF viewer, e.g. to follow links.
-                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(session.pdf)])
+                # Show the current PDF in the file manager (Finder: selected in its folder).
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(session.pdf)])
+                else:
+                    subprocess.Popen(["xdg-open", str(session.pdf.parent)])
                 return self._send(200, {"ok": True})
             if u.path == "/api/finish":
                 # Close the round at once and hand it on: the worker finishes the transcripts and

@@ -139,7 +139,7 @@ body.dragging #dropzone{display:flex}
 </head>
 <body>
 <header>
-	<div class="l"><b>Feedback</b><button id="openBtn" title="Open another PDF">Open</button><button id="helpBtn" title="Keyboard shortcuts and how saving works">Shortcuts</button><span id="docname" class="muted"></span></div>
+	<div class="l"><b>Feedback</b><button id="openBtn" title="Open another PDF">Open</button><button id="clipBtn" title="Open the PDF path on your clipboard (same as ⌘V)">📋</button><button id="helpBtn" title="Keyboard shortcuts and how saving works">Shortcuts</button><span id="docname" class="muted"></span></div>
 	<div id="mic" class="off" title="Microphone level. Click to choose the input device.">
 		<canvas id="meter" width="96" height="18"></canvas>
 		<span class="dev">mic off</span>
@@ -329,8 +329,8 @@ async function loadPdf() {
 	S.recent = st.recent || [];
 	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); updateMicUi(); showEmpty(); return; }
 	$("#docname").textContent = st.pdf;  // no jargon about source links: notes work either way
-	$("#docname").textContent = "↗ " + $("#docname").textContent;
-	$("#docname").title = "Open in your PDF viewer (links work there)\n" + (st.pdf_path || "");
+	$("#docname").textContent = "📁 " + $("#docname").textContent;
+	$("#docname").title = "Show in Finder\n" + (st.pdf_path || "");
 	$("#sess").textContent = st.session;
 	S.notes = st.notes; S.sel.clear();
 	S.pdfPath = st.pdf_path; S.sig = sigOf(st); S.pendingSig = null;
@@ -1023,11 +1023,18 @@ $("#genBtn").onclick = () => general();
 $("#genTextBtn").onclick = () => general(true);
 $("#zoomPct").onclick = () => zoomFit();
 $("#openBtn").onclick = showOpen;
+$("#clipBtn").onclick = async () => {
+	let t = "";
+	try { t = await navigator.clipboard.readText(); } catch (e) { return toast("Chrome would not share the clipboard: allow it for the reader, or press ⌘V", true); }
+	const p = pdfPathFrom(t);
+	if (!p) return toast("No PDF path on the clipboard (it must end in .pdf)", true);
+	openPath(p);
+};
 $("#zoomIn").onclick = () => zoom(1.15);
 $("#zoomOut").onclick = () => zoom(1 / 1.15);
 $("#helpBtn").onclick = showHelp;
 $("#finishBtn").onclick = finishRound;
-$("#docname").onclick = async () => { if (!S.pdfPath) return; try { await api("/api/external", {}); toast("Opened in your PDF viewer"); } catch (e) { toast(e.message, true); } };
+$("#docname").onclick = async () => { if (!S.pdfPath) return; try { await api("/api/external", {}); toast("Shown in Finder"); } catch (e) { toast(e.message, true); } };
 window.addEventListener("beforeunload", e => { if (S.active) { e.preventDefault(); e.returnValue = ""; } });
 
 updateMicUi();
