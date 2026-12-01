@@ -13,3 +13,19 @@
 \setTransitionsFor{SupplementalArrowsB}{\begingroup\fallbackfont}{\endgroup}
 \setTransitionsFor{LetterlikeSymbols}{\begingroup\fallbackfont}{\endgroup}
 \setTransitionsFor{NumberForms}{\begingroup\fallbackfont}{\endgroup}
+% ucharclasses misses a fallback character directly after a letter ("I→Br") and breaks a list item
+% when one is followed by a space inside brackets ("(− x"). Route the common ones explicitly.
+\usepackage{newunicodechar}
+\newunicodechar{→}{{\fallbackfont →}}
+\newunicodechar{←}{{\fallbackfont ←}}
+\newunicodechar{↔}{{\fallbackfont ↔}}
+\newunicodechar{⇒}{{\fallbackfont ⇒}}
+\newunicodechar{−}{{\fallbackfont −}}
+\newunicodechar{≈}{{\fallbackfont ≈}}
+\newunicodechar{≤}{{\fallbackfont ≤}}
+\newunicodechar{≥}{{\fallbackfont ≥}}
+\newunicodechar{≲}{{\fallbackfont ≲}}
+\newunicodechar{≳}{{\fallbackfont ≳}}
+\newunicodechar{≪}{{\fallbackfont ≪}}
+\newunicodechar{≫}{{\fallbackfont ≫}}
+\newunicodechar{∼}{{\fallbackfont ∼}}
