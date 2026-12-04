@@ -6,8 +6,10 @@
 # (POST /api/route): a tab already on this document (the same PDF or an earlier render
 # of the same draft), else a new one. Another document's tab is never taken over.
 # Each reader tab carries its id in the URL (#t=<id>). With Google Chrome on macOS this finds
-# that tab and brings it to the front; otherwise it opens the URL in the default browser
-# (FR_BROWSER names another macOS app to use). FR_NO_BROWSER=1 only starts and routes (tests).
+# that tab and selects it; otherwise it opens the URL in the default browser (FR_BROWSER names
+# another macOS app to use). Opens in the background so typing elsewhere is not interrupted:
+# the browser is never brought to the front. FR_FOREGROUND=1 brings it to the front instead.
+# FR_NO_BROWSER=1 only starts and routes (tests).
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 . "$HERE/_config.sh"
@@ -56,12 +58,14 @@ if [ "$(uname)" != "Darwin" ]; then
 fi
 
 BROWSER="${FR_BROWSER:-Google Chrome}"
+FG="${FR_FOREGROUND:-0}"
 FOUND=0
 if [ "$BROWSER" = "Google Chrome" ]; then
-	FOUND=$(osascript - "$URL" "#t=$TAB" <<'OSA' 2>/dev/null || echo 0
+	FOUND=$(osascript - "$URL" "#t=$TAB" "$FG" <<'OSA' 2>/dev/null || echo 0
 on run argv
 	set u to item 1 of argv
 	set tag to item 2 of argv
+	set fg to item 3 of argv
 	if application "Google Chrome" is not running then return 0
 	tell application "Google Chrome"
 		repeat with w in (every window)
@@ -70,8 +74,10 @@ on run argv
 				set t to item i of ts
 				if (URL of t) starts with u and (URL of t) contains tag then
 					set active tab index of w to i
-					set index of w to 1
-					activate
+					if fg is "1" then
+						set index of w to 1
+						activate
+					end if
 					return 1
 				end if
 			end repeat
@@ -83,6 +89,8 @@ OSA
 )
 fi
 if [ "$FOUND" != "1" ]; then
-	open -a "$BROWSER" "${URL}#t=$TAB" 2>/dev/null || open "${URL}#t=$TAB"
+	BG=-g
+	[ "$FG" = "1" ] && BG=
+	open $BG -a "$BROWSER" "${URL}#t=$TAB" 2>/dev/null || open $BG "${URL}#t=$TAB"
 fi
 echo "${PDF:-review queue}"
