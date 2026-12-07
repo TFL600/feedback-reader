@@ -57,6 +57,8 @@ kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 .pagewrap{position:relative;flex:none}
 .page{position:relative;background:#fff;box-shadow:0 2px 10px #0003;cursor:crosshair}
 .page canvas{display:block}
+/* Over a link (hyperref \href): a left click still pins, a right click opens the link. */
+.page.onlink{cursor:context-menu}
 .dot{position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:var(--pin);opacity:.75;pointer-events:none;z-index:4}
 .dot.live{width:12px;height:12px;margin:-6px 0 0 -6px;background:var(--rec);opacity:1;animation:pulse 1s infinite}
 .dot.hl{opacity:1;box-shadow:0 0 0 4px #e76f5155}
@@ -82,6 +84,15 @@ kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 #general{position:fixed;left:16px;bottom:16px;z-index:15;width:360px}
 #general .editor{position:static}
 #side{width:300px;flex:none;position:sticky;top:51px;max-height:calc(100vh - 51px);overflow:auto;padding:12px;border-left:1px solid var(--line);background:var(--panel)}
+/* The » button folds the notes list to a thin strip at the side (remembered); « opens it again. */
+#sideFold{float:right;margin:-3px -4px 0 6px;padding:0 7px;line-height:20px}
+#sideFold .n{display:none}
+@media (min-width:1001px){body.sidefold #side{width:36px;padding:10px 4px;overflow:hidden}body.sidefold #sideBody{display:none}
+	body.sidefold #sideFold{float:none;margin:0;padding:3px 0;width:100%;line-height:1.3}body.sidefold #sideFold .n{display:block;font-size:11px;color:var(--muted)}}
+/* A rebuilt PDF waits while the round has notes (pins must stay on the text they were made on). */
+#newver{position:fixed;top:calc(var(--hh,51px) + 8px);left:50%;transform:translateX(-50%);z-index:19;max-width:calc(100vw - 32px);background:var(--panel);color:var(--ink);border:1px solid var(--line);border-left:4px solid var(--warn);border-radius:6px;padding:4px 12px;font-size:12px;box-shadow:0 2px 8px #0002;cursor:pointer}
+#newver[hidden]{display:none}
+#newver u{color:var(--accent)}
 #side h3{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
 .item{padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer}
 .item .src{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted)}
@@ -132,7 +143,7 @@ button.danger.on,button.danger:hover{background:var(--rec);color:#fff}
 body.dragging #dropzone{display:flex}
 /* Narrow (portrait) screens hide the notes list; the Notes button slides it in over the page. */
 #sideBtn{display:none}
-@media (max-width:1000px){#side{display:none}#sideBtn{display:inline-block}
+@media (max-width:1000px){#side{display:none}#sideBtn{display:inline-block}#sideFold{display:none}
 	body.showside #side{display:block;position:fixed;right:0;top:var(--hh,51px);bottom:0;max-height:none;width:min(340px,90vw);z-index:18;box-shadow:-4px 0 16px #0003}
 	body.showside #sideBtn{background:var(--accent);color:#fff;border-color:var(--accent)}}
 </style>
@@ -156,11 +167,12 @@ body.dragging #dropzone{display:flex}
 </header>
 <div id="layout">
 	<div id="pages"></div>
-	<aside id="side"><h3><span id="count">0</span> notes · <span id="sess" class="muted"></span></h3>
+	<aside id="side"><button id="sideFold"></button><div id="sideBody"><h3><span id="count">0</span> notes · <span id="sess" class="muted"></span></h3>
 		<div id="selbar"><button id="selAll">Select all</button><button id="selDel" class="danger" hidden>Delete selected</button><button id="selClear" hidden>Clear</button></div>
-		<div id="list"></div></aside>
+		<div id="list"></div></div></aside>
 </div>
 <div id="general"></div>
+<div id="newver" hidden role="button" title="Load it now. Pins made on this version may then sit on different text.">A new version of this PDF is ready, it loads when you finish the round · <u>load now</u></div>
 <div id="hbar"><div></div></div>
 <div id="toast"></div>
 <div id="dropzone">Drop the PDF to open it</div>
@@ -324,7 +336,9 @@ function pickMime() {
 
 // ---------- PDF ----------
 const stateUrl = () => "/api/state?busy=" + (S.active ? 1 : 0) + (S.pdfPath ? "&pdf=" + encodeURIComponent(S.pdfPath) : "");
-async function loadPdf() {
+// opts.latest: the PDF on disk now. Otherwise the version the round is on (shown_mtime): once a round
+// has notes, a rebuild waits (see poll), also across a reload of the page or a restart of the reader.
+async function loadPdf(opts = {}) {
 	const st = await api(stateUrl());
 	S.recent = st.recent || [];
 	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); updateMicUi(); showEmpty(); return; }
@@ -334,20 +348,38 @@ async function loadPdf() {
 	$("#sess").textContent = st.session;
 	S.notes = st.notes; S.sel.clear();
 	S.pdfPath = st.pdf_path; S.sig = sigOf(st); S.pendingSig = null;
-	S.pdf = await pdfjsLib.getDocument({ url: U("/doc.pdf?t=" + Date.now()) }).promise;
+	const v = opts.latest ? st.pdf_mtime : (st.shown_mtime ?? st.pdf_mtime);
+	S.shown = v;
+	S.pdf = await pdfjsLib.getDocument({ url: U("/doc.pdf?v=" + v + "&t=" + Date.now()) }).promise;
 	S.pages = [];
 	for (let i = 1; i <= S.pdf.numPages; i++) S.pages.push({ num: i, page: await S.pdf.getPage(i), text: null });
 	if (!S.scale) S.scale = fitScale();
 	await render();
 	renderList(); updateMicUi();
+	setStale(v !== st.pdf_mtime);
 	if (st.show_queue) showOpen();
 }
+async function loadKeepScroll(opts) {
+	const frac = window.scrollY / Math.max(1, document.body.scrollHeight);
+	await loadPdf(opts);
+	window.scrollTo(0, frac * document.body.scrollHeight);
+}
+// The banner: a newer build is on disk but the round's notes keep the version they were made on.
+function setStale(on) { S.stale = on; $("#newver").hidden = !on; }
+$("#newver").onclick = async () => {
+	if (await finish() === false) return;
+	await loadKeepScroll({ latest: true });
+	toast("New version loaded");
+};
 // Fit page + gutter into the space left of the sidebar. 0.3: wide pages (photo-book spreads) must fit.
 function fitScale() { const w = $("#pages").clientWidth - 40, pw = S.pages[0].page.view[2]; return Math.max(0.3, Math.min(1.6, (w - GUTTER) / pw)); }
 async function reloadPdf() { await finish({ force: true }); await loadPdf(); }
 
 // The PDF reloads itself when it is rebuilt (latexmk) or when Claude opens another one in this tab.
 // It waits until the file has stopped changing for one poll, and never while a note is open.
+// A rebuild during a round that has notes never reloads: the pins would land on other text (a rebuild
+// mid-round once moved four notes). A banner says a new version is ready; it loads after Finish round,
+// or when the banner is clicked.
 function sigOf(st) { return st.pdf ? `${st.pdf_path}|${st.pdf_mtime}` : "none"; }
 async function poll() {
 	clearTimeout(S.pollT);
@@ -361,14 +393,13 @@ async function poll() {
 			for (const m of st.notes) { const n = S.notes.find(x => x.id === m.id); if (n && m.transcript !== undefined && n.transcript !== m.transcript) { n.transcript = m.transcript; changed = true; } }
 			if (changed) { renderList(); drawPins(); }
 		}
-		if (S.sig !== undefined && sig !== S.sig) {
-			if (S.pendingSig !== sig) S.pendingSig = sig;
+		if (S.sig !== undefined && (sig !== S.sig || S.stale)) {
+			const same = st.pdf_path === S.pdfPath;
+			if (same && (roots().length || S.active)) setStale(true);
+			else if (sig !== S.sig && S.pendingSig !== sig) S.pendingSig = sig;
 			else if (!S.active && $("#modal").hidden) {
-				const same = st.pdf_path === S.pdfPath;
-				const frac = window.scrollY / Math.max(1, document.body.scrollHeight);
-				if (!same) S.scale = null;
-				await loadPdf();
-				if (same) window.scrollTo(0, frac * document.body.scrollHeight);
+				if (!same) { S.scale = null; await loadPdf({ latest: true }); }
+				else await loadKeepScroll({ latest: true });
 				toast(same ? "PDF rebuilt: reloaded" : `Opened ${st.pdf}`);
 			}
 		}
@@ -537,6 +568,14 @@ async function render() {
 		const tl = document.createElement("div"); tl.className = "textLayer"; tl.style.setProperty("--scale-factor", S.scale); div.appendChild(tl);
 		pdfjsLib.renderTextLayer({ textContentSource: p.page.streamTextContent(), container: tl, viewport: vp });
 		div.addEventListener("click", e => onPageClick(e, p));
+		if (!p.linksP) p.linksP = p.page.getAnnotations().then(an => {
+			p.links = an.filter(a => a.subtype === "Link").map(a => ({ rect: pdfjsLib.Util.normalizeRect(a.rect), url: httpUrl(a.url || a.unsafeUrl) })).filter(l => l.url);
+		}).catch(() => { p.links = []; });
+		div.addEventListener("contextmenu", e => { const l = linkAt(e, p); if (l) { e.preventDefault(); openLink(l.url); } });
+		div.addEventListener("mousemove", e => {
+			const l = linkAt(e, p), tip = l ? `Right-click to open ${l.url}` : "";
+			if (div.title !== tip) { div.title = tip; div.classList.toggle("onlink", !!l); }
+		});
 	}
 	$("#zoomPct").textContent = Math.round(S.scale * 100) + "%";
 	drawPins();
@@ -555,6 +594,29 @@ $("#hbar").addEventListener("scroll", () => { const pg = $("#pages"), hb = $("#h
 $("#pages").addEventListener("scroll", () => { const pg = $("#pages"), hb = $("#hbar"); if (Math.abs(pg.scrollLeft - hb.scrollLeft) > 0.5) hb.scrollLeft = pg.scrollLeft; });
 window.addEventListener("resize", updHbar);
 $("#sideBtn").onclick = () => { document.body.classList.toggle("showside"); updHbar(); };
+function updFold() {
+	const f = document.body.classList.contains("sidefold"), b = $("#sideFold");
+	b.innerHTML = f ? `«<span class="n"></span>` : "»";
+	if (f) b.querySelector(".n").textContent = roots().length;
+	b.title = f ? "Show the notes list" : "Fold the notes list away to the side";
+}
+document.body.classList.toggle("sidefold", !!store.get("fr-side-folded", false));
+$("#sideFold").onclick = () => { store.set("fr-side-folded", document.body.classList.toggle("sidefold")); updFold(); updHbar(); };
+updFold();
+
+// Links in the PDF (hyperref \href, e.g. https://doi.org/...): a left click pins as everywhere else,
+// a right click opens the link in a new browser tab. Only http(s).
+function httpUrl(u) { try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : null; } catch (e) { return null; } }
+function linkAt(e, p) {
+	if (!p.links || !p.links.length) return null;
+	const r = p.el.getBoundingClientRect(), [x, y] = p.vp.convertToPdfPoint(e.clientX - r.left, e.clientY - r.top);
+	return p.links.find(l => x >= l.rect[0] && x <= l.rect[2] && y >= l.rect[1] && y <= l.rect[3]) || null;
+}
+function openLink(url) {
+	const w = window.open(url, "_blank");
+	if (!w) return toast("Chrome blocked the new tab: allow pop-ups for the reader", true);
+	try { w.opener = null; } catch (e) {}
+}
 
 async function textAt(p, xbp, ybp) {
 	// Line of PDF text under a point (top-left bp coordinates), the nearest word and its offset.
@@ -604,8 +666,8 @@ function drawPins() {
 		p.wrap.appendChild(bar);
 	});
 }
-// The buttons beside a margin number: add to the note by voice (no need to open it first), play its
-// recording, delete it (after asking).
+// The buttons beside a margin number: add to the note by voice (no need to open it first) or by typing,
+// play its recording, delete it (after asking).
 function pinButtons(n, k) {
 	const say = document.createElement("button"); say.textContent = "🎙"; say.title = `Add to note ${k}, spoken: records at once`;
 	say.onclick = async e => {
@@ -614,6 +676,8 @@ function pinButtons(n, k) {
 		if (!S.micOn) { S.micOn = true; S.asleep = false; updateMicUi(); }  // a mic button records, even with the mic off
 		addTo(n);
 	};
+	const type = document.createElement("button"); type.textContent = "⌨"; type.title = `Add to note ${k}, typed or pasted (never records)`;
+	type.onclick = e => { e.stopPropagation(); addTo(n, true); };
 	const play = n.audio ? playBtn(n, true) : Object.assign(document.createElement("button"), { textContent: "▶", disabled: true, title: "Typed note: no recording" });
 	const del = document.createElement("button"); del.textContent = "🗑"; del.className = "danger"; del.title = `Delete note ${k}`;
 	del.onclick = e => {
@@ -623,7 +687,7 @@ function pinButtons(n, k) {
 			delIds([n.id]);
 		});
 	};
-	return [say, play, del];
+	return [say, type, play, del];
 }
 
 async function onPageClick(e, p) {
@@ -764,6 +828,7 @@ async function finish(opts = {}) {
 		n.audio = `${n.id}.${ext}`;
 		n.peak = +a.peak.toFixed(4);
 	}
+	if (n.pdf_mtime === undefined) n.pdf_mtime = S.shown;  // the version on screen (it may be older than the file, see poll)
 	// A failed save must say so: notes once failed for an hour with nothing on screen.
 	try {
 		if (n.audio) await api(`/api/audio?id=${n.id}&ext=${n.audio.split(".").pop()}`, blob, true);
@@ -905,7 +970,7 @@ function playBtn(m, icons) {
 function renderList() {
 	const T = roots();
 	setTitle();
-	$("#count").textContent = T.length; $("#count2").textContent = T.length;
+	$("#count").textContent = T.length; $("#count2").textContent = T.length; updFold();
 	$("#selDel").hidden = $("#selClear").hidden = !S.sel.size;
 	$("#selDel").textContent = `Delete ${S.sel.size} selected`;
 	const L = $("#list"); L.innerHTML = "";
@@ -967,6 +1032,7 @@ async function finishRound() {
 	});
 	S.notes = []; S.sel.clear(); drawPins(); renderList();
 	$("#sess").textContent = r.new_session;
+	if (S.stale) { await loadKeepScroll({ latest: true }); toast("New version of the PDF loaded"); }
 }
 
 function showHelp() {
@@ -980,7 +1046,7 @@ function showHelp() {
 			<li><b>Save</b> a note: Enter, the Save button, clicking its pin again, or just clicking somewhere else (that saves it and starts the next one). A general remark also saves when you press General again.</li>
 			<li>Every saved note is on disk at once. Closing the tab or the reader loses nothing, and the next start resumes the round.</li>
 			<li><b>Discard</b> the note you are making: Esc or Discard. A click under a second with nothing typed is ignored.</li>
-			<li><b>Add</b> something you forgot: <b>+ 🎙</b> (spoken) or <b>+ ⌨</b> (typed or pasted) in the list, 🎙 beside its number in the margin (records at once), or open the note. It is kept with the note.</li>
+			<li><b>Add</b> something you forgot: <b>+ 🎙</b> (spoken) or <b>+ ⌨</b> (typed or pasted) in the list, 🎙 or ⌨ beside its number in the margin (🎙 records at once), or open the note. It is kept with the note.</li>
 			<li><b>Delete</b> a saved note: 🗑 beside its number in the margin, or open it, then Delete. <b>Several</b>: tick them in the list, then Delete selected (Select all ticks every one).</li>
 			<li><b>Play back</b>: ▶ beside its number in the margin or in the list (it turns into ⏸ Pause while playing), or open the note.</li>
 			<li><b>Finish round</b> copies a command (<code>/apply-feedback …</code> by default) for you to paste into Claude Code, at once. Clips are transcribed in the background as you go; Claude waits for any that are left.</li>
@@ -988,7 +1054,9 @@ function showHelp() {
 			<li><b>Find</b>: Cmd+F (the browser's own search) works on the PDF text. <b>Zoom</b>: pinch, Cmd + / Cmd −, or the buttons; the % button (or Cmd 0) fits the width.</li>
 			<li><b>Tabs</b>: each tab is its own document and round. Opening another PDF from a tab with notes opens a new tab, so nothing is hidden.</li>
 			<li><b>Mic check</b>: the bars in the top bar move when the mic hears you. Click them to pick another input. A note silent for 3 s turns red. After ${SLEEP_MIN} idle minutes the mic is released (no orange dot); the next note wakes it.</li>
-			<li>The PDF <b>reloads itself</b> when it is rebuilt.</li></ul>`;
+			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you.</li>
+			<li><b>Links</b> in the PDF (a DOI, a URL): right-click opens them in a new tab. A left click pins as usual.</li>
+			<li><b>Notes list</b>: » at its top folds it to the side, « opens it again.</li></ul>`;
 		const t = body.querySelector("#keys");
 		for (const [k, a] of Object.entries(ACTIONS)) {
 			const tr = document.createElement("tr");

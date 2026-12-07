@@ -30,14 +30,17 @@ a reply belongs to.
    fixes words it keeps mishearing.
 3. **Notes pinned to text.** Each note keeps its page, its position, the line of PDF text under the
    click and the word clicked.
-   Beside each note's number in the margin, small buttons add to it by voice, play it back or delete it.
+   Beside each note's number in the margin, small buttons add to it by voice or by typing, play it
+   back or delete it. Links in the PDF (a DOI, a URL) open with a right click; a left click pins.
 4. **Mapped to the source.** For a LaTeX document compiled with `-synctex=1`, every pin is mapped
    to its `.tex` file and line through SyncTeX, then corrected to the sentence actually clicked.
 5. **An agent applies your spoken feedback.** *Finish round* copies a command such as
    `/apply-feedback <round>` to the clipboard. Pasted into [Claude Code](https://claude.com/claude-code),
    the agent reads a compact `feedback.md` (a few thousand tokens for 30 notes, never audio), makes
    the edits, asks only about the ambiguous ones and logs every before/after pair. A rebuilt PDF
-   reloads in the reader by itself, ready for the next round.
+   reloads in the reader by itself, ready for the next round. Pins never move under you: if the PDF
+   is rebuilt while a round has notes, a banner says so and the new version loads after *Finish
+   round* (or when you click the banner).
 
 It also works on PDFs that are not LaTeX (a Word export, a co-author's draft, an AI answer): notes
 still carry the clicked text, so the agent can find the passage.

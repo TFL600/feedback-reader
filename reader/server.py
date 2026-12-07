@@ -103,8 +103,10 @@ def synctex_exe():
     return shutil.which("synctex") or "/Library/TeX/texbin/synctex"
 
 
-def synctex_lookup(pdf: Path, page: int, x: float, y: float):
-    """PDF point -> (source file relative to the project, or absolute, line). None if unavailable."""
+def synctex_lookup(pdf: Path, page: int, x: float, y: float, base: Path | None = None):
+    """PDF point -> (source file relative to the project, or absolute, line). None if unavailable.
+    base: the folder relative Input paths are read from (the build folder; differs from pdf.parent
+    for a kept copy of an earlier version, see Session.version)."""
     exe = synctex_exe()
     if not Path(exe).exists():
         return None
@@ -121,7 +123,7 @@ def synctex_lookup(pdf: Path, page: int, x: float, y: float):
         return None
     src = Path(m_in.group(1).strip())
     if not src.is_absolute():
-        src = (pdf.parent / src)
+        src = ((base or pdf.parent) / src)
     src = Path(os.path.normpath(src))
     return {"file": rel(src), "line": int(m_line.group(1))}
 
@@ -139,6 +141,7 @@ class Session:
         else:
             self.dir = root / f"{stem}-{datetime.now():%Y-%m-%d-%H%M%S}"
         self.file = self.dir / "notes.json"
+        self.shown = None  # pdf_mtime of the version the browser last loaded (see shown_version)
         self.ensure()
         self.snapshot()
 
@@ -168,11 +171,37 @@ class Session:
         copy = self.dir / "pdfs" / f"{int(mtime)}.pdf"
         copy.parent.mkdir(exist_ok=True)
         shutil.copy2(self.pdf, copy)
+        # The SyncTeX file too: a note made on this version after a rebuild must be mapped with the
+        # SyncTeX of this version, not of the new one (synctex finds <name>.synctex.gz beside the copy).
+        sync = self.pdf.with_suffix(".synctex.gz")
+        if sync.exists():
+            shutil.copy2(sync, copy.with_suffix(".synctex.gz"))
         git = lambda *a: subprocess.run(["git", "-C", str(self.pdf.parent), *a], capture_output=True, text=True).stdout.strip()
         versions.append({"pdf_mtime": mtime, "copy": str(copy.relative_to(self.dir)),
                          "commit": git("rev-parse", "--short", "HEAD"), "dirty": bool(git("status", "--porcelain")),
                          "seen": datetime.now().isoformat(timespec="seconds")})
         meta_f.write_text(json.dumps(meta, indent=2))
+
+    def version(self, mtime) -> Path | None:
+        """The kept copy of an earlier version of the PDF (pdfs/<int mtime>.pdf), None if there is none."""
+        try:
+            copy = self.dir / "pdfs" / f"{int(float(mtime))}.pdf"
+        except (TypeError, ValueError):
+            return None
+        return copy if copy.is_file() else None
+
+    def shown_version(self, notes) -> float:
+        """Which version of the PDF the round is on. Once a round has notes, a rebuild never replaces
+        the PDF under them (pins would land on other text): the browser keeps the version it had,
+        from the copy in pdfs/, until the round is finished or the reader is asked to load the new one.
+        That is the version last loaded, or after a restart the one the latest note was made on."""
+        live = self.pdf.stat().st_mtime
+        v = self.shown
+        if v is None and notes:
+            v = max(notes, key=lambda n: n.get("created", "")).get("pdf_mtime")
+        if not notes or v is None or v == live or not self.version(v):
+            return live
+        return v
 
     def load(self):
         if self.file.exists():
@@ -481,6 +510,7 @@ def make_handler(tabs: Tabs, worker: Worker):
                 if not session:
                     return self._send(200, {"pdf": None, "tab": tid, "show_queue": show_queue, "recent": recent_list(), "synctex": Path(synctex_exe()).exists()})
                 has_sync = session.pdf.with_suffix(".synctex.gz").exists() or session.pdf.with_suffix(".synctex").exists()
+                notes = session.load()
                 return self._send(200, {
                     "pdf": session.pdf.name,
                     "tab": tid,
@@ -488,8 +518,9 @@ def make_handler(tabs: Tabs, worker: Worker):
                     "group": session.dir.parent.name,
                     "pdf_path": str(session.pdf),
                     "pdf_mtime": session.pdf.stat().st_mtime,
+                    "shown_mtime": session.shown_version(notes),
                     "session": session.dir.name,
-                    "notes": session.load(),
+                    "notes": notes,
                     "synctex": has_sync and Path(synctex_exe()).exists(),
                     "recent": recent_list(),
                 })
@@ -503,6 +534,18 @@ def make_handler(tabs: Tabs, worker: Worker):
                     return self._send(404, {"error": "no audio"})
                 return self._send(200, f.read_bytes(), {"mp4": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav", "m4a": "audio/mp4"}.get(ext, "audio/webm"))
             if u.path == "/doc.pdf":
+                # ?v=<pdf_mtime>: an earlier version from the round's copies (see Session.shown_version).
+                live = session.pdf.stat().st_mtime
+                try:
+                    v = float(q["v"]) if q.get("v") else None
+                except ValueError:
+                    v = None
+                copy = session.version(v) if v is not None and v != live else None
+                if copy:
+                    session.shown = v
+                    return self._send(200, copy.read_bytes(), "application/pdf")
+                session.snapshot()  # the version on screen always has a copy, in case it is rebuilt
+                session.shown = live
                 return self._send(200, session.pdf.read_bytes(), "application/pdf")
             return self._send(404, {"error": "not found"})
 
@@ -592,10 +635,17 @@ def make_handler(tabs: Tabs, worker: Worker):
                 note = json.loads(self._body() or b"{}")
                 if not SAFE_ID.match(str(note.get("id", ""))):
                     return self._send(400, {"error": "bad id"})
+                # A note made on an earlier version (the PDF was rebuilt during a round with notes, see
+                # Session.shown_version) keeps that version, and is mapped with that version's SyncTeX.
+                live = session.pdf.stat().st_mtime
+                old = session.version(note["pdf_mtime"]) if note.get("pdf_mtime") not in (None, live) else None
                 if note.get("kind") == "anchored" and "source" not in note:
-                    note["source"] = synctex_lookup(session.pdf, int(note["page"]), float(note["x"]), float(note["y"]))
-                note["pdf_mtime"] = session.pdf.stat().st_mtime
-                session.snapshot()
+                    sync_pdf = old if old and old.with_suffix(".synctex.gz").exists() else session.pdf  # no copy: as before
+                    note["source"] = synctex_lookup(sync_pdf, int(note["page"]), float(note["x"]), float(note["y"]),
+                                                    base=session.pdf.parent)
+                if not old:
+                    note["pdf_mtime"] = live
+                    session.snapshot()
                 with LOCK:
                     notes = [n for n in session.load() if n["id"] != note["id"]]
                     notes.append(note)

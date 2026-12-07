@@ -168,7 +168,9 @@ def process(sess: Path) -> int:
             n["transcript"] = transcribe(a, glossary) if a.exists() else ""
         if n.get("kind") == "anchored":
             if not n.get("source"):
-                n["source"] = synctex_lookup(pdf, n["page"], n["x"], n["y"])
+                # On the version the note was made on (pdfs/<int mtime>.pdf, kept with its SyncTeX).
+                old = sess / "pdfs" / f"{int(n['pdf_mtime'])}.pdf" if n.get("pdf_mtime") else None
+                n["source"] = synctex_lookup(old if old and old.with_suffix(".synctex.gz").exists() else pdf, n["page"], n["x"], n["y"], base=pdf.parent)
             n["source"] = refine_source(n)
     (sess / "notes.json").write_text(json.dumps(notes, indent=2, ensure_ascii=False))
 

@@ -222,6 +222,31 @@ class ServerTest(unittest.TestCase):
         self.assertIn("Clicked: “A sentence worth cutting.” (word: cutting)", md)
         self.assertIn("## 2 · general", md)
 
+    def test_a_rebuild_never_moves_notes(self):
+        # A PDF rebuilt during a round with notes: the round stays on the version its notes were made on.
+        pdf = make_pdf(TMP / "rebuild" / "rebuilt.pdf")
+        os.utime(pdf, (1_700_000_000, 1_700_000_000))
+        tab = self.call("POST", "/api/route", {"path": str(pdf)})["tab"]
+        st = self.call("GET", f"/api/state?tab={tab}")
+        self.assertEqual(st["shown_mtime"], st["pdf_mtime"], "no notes yet: the PDF on disk")
+        old = st["pdf_mtime"]
+        self.call("POST", f"/api/note?tab={tab}", {"id": "r1", "kind": "general", "typed": "One.",
+                                                    "pdf_mtime": old, "created": "2026-01-01T10:00:00"})
+        pdf.write_bytes(PDF_BYTES.replace(b"%%EOF", b"% rebuilt\n%%EOF"))
+        st = self.call("GET", f"/api/state?tab={tab}")
+        self.assertNotEqual(st["pdf_mtime"], old)
+        self.assertEqual(st["shown_mtime"], old, "a round with notes keeps its version")
+        url = f"http://127.0.0.1:{self.port}/doc.pdf?tab={tab}&v={old}"
+        with urllib.request.urlopen(url, timeout=10) as r:
+            self.assertEqual(r.read(), PDF_BYTES, "the earlier version comes from the round's copy")
+        n = self.call("POST", f"/api/note?tab={tab}", {"id": "r2", "kind": "general", "typed": "Two.",
+                                                        "pdf_mtime": old, "created": "2026-01-01T10:01:00"})
+        self.assertEqual(n["pdf_mtime"], old, "a note made on the earlier version keeps it")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/doc.pdf?tab={tab}&v={st['pdf_mtime']}", timeout=10) as r:
+            self.assertIn(b"rebuilt", r.read())
+        st = self.call("GET", f"/api/state?tab={tab}")
+        self.assertEqual(st["shown_mtime"], st["pdf_mtime"], "once the new version is loaded, it is the round's")
+
     def test_a_second_server_exits_cleanly(self):
         env = {**os.environ, "FR_HOME": str(self.home)}
         r = subprocess.run([sys.executable, str(ROOT / "reader" / "server.py"), "--no-browser", "--port", str(self.port)],
