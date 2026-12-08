@@ -272,5 +272,55 @@ class ServerTest(unittest.TestCase):
             self.call("POST", f"/api/note?tab={tab}", {"id": "../../etc", "kind": "general"})
 
 
+LATEXMK = server.shutil.which("latexmk", path="/Library/TeX/texbin:" + os.environ.get("PATH", ""))
+
+
+@unittest.skipUnless(LATEXMK, "latexmk not installed")
+class RebuildTest(unittest.TestCase):
+    """Rebuild PDF: offered only when a source changed since the last latexmk build, and runs it."""
+
+    def setUp(self):
+        self.proj = Path(tempfile.mkdtemp(prefix="fr-build-", dir=TMP))
+        (self.proj / ".latexmkrc").write_text("$pdf_mode = 1;\n$out_dir = 'out';\n")
+        self.tex = self.proj / "doc.tex"
+        self.tex.write_text("\\documentclass{article}\n\\begin{document}\nFirst version.\n\\end{document}\n")
+        subprocess.run([LATEXMK, "doc.tex"], cwd=self.proj, capture_output=True, check=True)
+        self.pdf = self.proj / "out" / "doc.pdf"
+        self.b = server.Builder()
+
+    def wait(self):
+        for _ in range(300):
+            if not self.b.jobs[str(self.pdf)]["running"]:
+                return self.b.jobs[str(self.pdf)]
+            time.sleep(0.1)
+        self.fail("build did not finish")
+
+    def test_offered_only_after_a_change(self):
+        self.assertFalse(self.b.state(self.pdf, False)["stale"], "fresh build: nothing to rebuild")
+        os.utime(self.tex)  # touched, same content: latexmk would not rebuild either
+        self.assertFalse(self.b.state(self.pdf, False)["stale"])
+        self.tex.write_text(self.tex.read_text().replace("First", "Second"))
+        st = self.b.state(self.pdf, False)
+        self.assertTrue(st["stale"])
+        self.assertEqual(st["changed"], ["doc.tex"])
+        self.assertTrue(self.b.state(self.pdf, True)["blocked"], "a round with notes blocks it")
+        before = self.pdf.stat().st_mtime
+        self.assertTrue(self.b.start(self.pdf).get("ok"))
+        job = self.wait()
+        self.assertTrue(job["ok"], job["message"])
+        self.assertGreater(self.pdf.stat().st_mtime, before)
+        self.assertFalse(self.b.state(self.pdf, False)["stale"])
+
+    def test_errors_come_back(self):
+        self.tex.write_text(self.tex.read_text().replace("First version.", "\\undefinedmacro"))
+        self.b.start(self.pdf)
+        job = self.wait()
+        self.assertFalse(job["ok"])
+        self.assertIn("Undefined control sequence", job["message"])
+
+    def test_not_for_a_pdf_outside_a_latexmk_project(self):
+        self.assertIsNone(self.b.state(make_pdf(TMP / "plain" / "x.pdf"), False))
+
+
 if __name__ == "__main__":
     unittest.main()

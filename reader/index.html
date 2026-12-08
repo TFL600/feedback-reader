@@ -111,6 +111,8 @@ button.danger.on,button.danger:hover{background:var(--rec);color:#fff}
 #modal .add{margin:10px 0 0;padding-left:10px;border-left:2px solid var(--line)}
 #toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--accent);color:#fff;padding:6px 12px;border-radius:6px;opacity:0;transition:opacity .3s;pointer-events:none}
 #toast.show{opacity:1}#toast.bad{background:var(--rec)}
+#toast{white-space:pre-line;max-width:min(640px,calc(100vw - 32px))}#toast.long.show{pointer-events:auto;cursor:pointer}
+#rebuildBtn{border-color:#e9a23b;background:#e9a23b22}#rebuildBtn:disabled{opacity:.75;cursor:progress}
 #modal{position:fixed;inset:0;z-index:50;background:#0006;display:flex;align-items:center;justify-content:center}
 #modal[hidden]{display:none}
 #modal .box{width:min(600px,calc(100vw - 32px));max-height:calc(100vh - 64px);overflow:auto;background:var(--panel);color:var(--ink);border-radius:10px;padding:18px;box-shadow:0 10px 40px #0006}
@@ -162,6 +164,7 @@ body.dragging #dropzone{display:flex}
 		<button id="genTextBtn" title="General remark, typed or pasted: never records">⌨ General</button>
 		<button id="micBtn">🎙 Mic on</button>
 		<button id="zoomOut" title="Zoom out (Cmd −, or pinch)">−</button><button id="zoomPct" title="Fit to width (Cmd 0)">100%</button><button id="zoomIn" title="Zoom in (Cmd +, or pinch)">+</button>
+		<button id="rebuildBtn" hidden>⟳ Rebuild PDF</button>
 		<button id="finishBtn" class="on">✓ Finish round</button>
 	</div>
 </header>
@@ -231,7 +234,8 @@ async function api(path, body, raw) {
 	if (!r.ok) throw new Error(j.error || (path + " " + r.status));
 	return j;
 }
-function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.classList.toggle("bad", !!bad); t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), bad ? 3500 : 1600); }
+// ms: how long it stays (build errors stay longer, and a click on them hides them).
+function toast(msg, bad, ms) { const t = $("#toast"); t.textContent = msg; t.classList.toggle("bad", !!bad); t.classList.toggle("long", !!ms); t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms || (bad ? 3500 : 1600)); }
 
 // ---------- shortcuts (editable, saved per browser) ----------
 const ACTIONS = {
@@ -341,7 +345,7 @@ const stateUrl = () => "/api/state?busy=" + (S.active ? 1 : 0) + (S.pdfPath ? "&
 async function loadPdf(opts = {}) {
 	const st = await api(stateUrl());
 	S.recent = st.recent || [];
-	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); updateMicUi(); showEmpty(); return; }
+	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); updateMicUi(); updateBuild(null); showEmpty(); return; }
 	$("#docname").textContent = st.pdf;  // no jargon about source links: notes work either way
 	$("#docname").textContent = "📁 " + $("#docname").textContent;
 	$("#docname").title = "Show in Finder\n" + (st.pdf_path || "");
@@ -357,6 +361,7 @@ async function loadPdf(opts = {}) {
 	await render();
 	renderList(); updateMicUi();
 	setStale(v !== st.pdf_mtime);
+	updateBuild(st.build);
 	if (st.show_queue) showOpen();
 }
 async function loadKeepScroll(opts) {
@@ -375,6 +380,32 @@ $("#newver").onclick = async () => {
 function fitScale() { const w = $("#pages").clientWidth - 40, pw = S.pages[0].page.view[2]; return Math.max(0.3, Math.min(1.6, (w - GUTTER) / pw)); }
 async function reloadPdf() { await finish({ force: true }); await loadPdf(); }
 
+// Rebuild PDF: offered when the PDF's sources changed since it was built (the server compares them with
+// latexmk's own record) and no round with notes is open on it, typically right after Finish round, when
+// Claude's edits are on disk but nothing has run latexmk. The server runs latexmk in the background; the
+// poll below then reloads the new PDF as for any rebuild. The project's .latexmkrc guard still has the
+// last word (its refusal shows in a toast).
+function updateBuild(b) {
+	const btn = $("#rebuildBtn"), running = !!(b && b.running);
+	if (running && !S.building) S.building = b.started;  // started from another tab, or before a page reload
+	btn.hidden = !(b && (running || (b.stale && !b.blocked && !roots().length && !S.active)));
+	btn.disabled = running;
+	btn.textContent = running ? `⟳ Rebuilding… ${Math.max(0, Math.round(Date.now() / 1000 - b.started))} s`
+		: b && b.ok === false && !b.changed.length ? "⟳ Retry rebuild" : "⟳ Rebuild PDF";
+	btn.title = b && b.changed && b.changed.length ? "Sources changed since this PDF was built: " + b.changed.join(", ") + "\nRuns latexmk, then reloads." : "Runs latexmk again, then reloads.";
+	if (S.building && b && !running && b.finished >= S.building) {
+		S.building = null;
+		if (b.ok !== true) { toast(b.message, true, 15000); if (b.ok === null) S.buildErr = b.message; }  // null: a PDF despite errors, about to reload
+		else if (b.message !== "Rebuilt") toast(b.message);  // "Rebuilt": the reload below says "PDF rebuilt: reloaded"
+	}
+}
+$("#rebuildBtn").onclick = async () => {
+	if (await finish() === false) return;
+	try { const r = await api("/api/rebuild", {}); S.building = r.started; toast(`Rebuilding the PDF (${r.command})…`); poll(); }
+	catch (e) { toast(e.message, true, 8000); }
+};
+$("#toast").onclick = () => $("#toast").classList.remove("show");
+
 // The PDF reloads itself when it is rebuilt (latexmk) or when Claude opens another one in this tab.
 // It waits until the file has stopped changing for one poll, and never while a note is open.
 // A rebuild during a round that has notes never reloads: the pins would land on other text (a rebuild
@@ -386,6 +417,7 @@ async function poll() {
 	try {
 		const st = await api(stateUrl());
 		const sig = sigOf(st);
+		if (st.pdf_path === S.pdfPath) updateBuild(st.build);
 		if (st.show_queue && sig === S.sig) showOpen();  // Raycast with no PDF, routed to this tab
 		// Transcripts arrive in the background as you go (the server transcribes each clip when it is saved).
 		if (sig === S.sig && st.notes) {
@@ -400,7 +432,9 @@ async function poll() {
 			else if (!S.active && $("#modal").hidden) {
 				if (!same) { S.scale = null; await loadPdf({ latest: true }); }
 				else await loadKeepScroll({ latest: true });
-				toast(same ? "PDF rebuilt: reloaded" : `Opened ${st.pdf}`);
+				if (same && S.buildErr) toast(S.buildErr + "\n(PDF reloaded)", true, 15000);  // keep the build's errors in sight
+				else toast(same ? "PDF rebuilt: reloaded" : `Opened ${st.pdf}`);
+				S.buildErr = null;
 			}
 		}
 	} catch (e) {}
@@ -1031,6 +1065,7 @@ async function finishRound() {
 	S.notes = []; S.sel.clear(); drawPins(); renderList();
 	$("#sess").textContent = r.new_session;
 	if (S.stale) { await loadKeepScroll({ latest: true }); toast("New version of the PDF loaded"); }
+	poll();  // the Rebuild PDF button shows at once if the sources changed during the round
 }
 
 function showHelp() {
@@ -1052,7 +1087,7 @@ function showHelp() {
 			<li><b>Find</b>: Cmd+F (the browser's own search) works on the PDF text. <b>Zoom</b>: pinch, Cmd + / Cmd −, or the buttons; the % button (or Cmd 0) fits the width.</li>
 			<li><b>Tabs</b>: each tab is its own document and round. Opening another PDF from a tab with notes opens a new tab, so nothing is hidden.</li>
 			<li><b>Mic check</b>: the bars in the top bar move when the mic hears you. Click them to pick another input. A note silent for 3 s turns red. After ${SLEEP_MIN} idle minutes the mic is released (no orange dot); the next note wakes it.</li>
-			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you.</li>
+			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you. While a round has notes, the project's build guard also refuses to rebuild, so edits made meanwhile wait: once the round is finished (or has no notes), <b>⟳ Rebuild PDF</b> appears whenever the sources have changed since the PDF was built. It runs latexmk in the PDF's project, shows errors in a message, and the new PDF reloads itself.</li>
 			<li><b>Links</b> in the PDF (a DOI, a URL): right-click opens them in a new tab. A left click pins as usual.</li>
 			<li><b>Notes list</b>: » at its top folds it to the side, « opens it again.</li></ul>`;
 		const t = body.querySelector("#keys");

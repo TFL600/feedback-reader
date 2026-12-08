@@ -31,6 +31,7 @@ Stdlib only. Binds to 127.0.0.1, so nothing is reachable from the network.
 """
 import argparse
 import errno
+import hashlib
 import json
 import os
 import re
@@ -126,6 +127,171 @@ def synctex_lookup(pdf: Path, page: int, x: float, y: float, base: Path | None =
         src = ((base or pdf.parent) / src)
     src = Path(os.path.normpath(src))
     return {"file": rel(src), "line": int(m_line.group(1))}
+
+
+def open_round_with_notes(pdf: Path) -> bool:
+    """Whether an unfinished round with notes is open on this PDF: the same test as the build guard in
+    the thesis .latexmkrc, which refuses to rebuild then (pins would move)."""
+    for meta in FEEDBACK.glob("*/*-*/session.json"):
+        d = meta.parent
+        if (d / "FINISHED").exists() or (d / "PROCESSED").exists():
+            continue
+        try:
+            if json.loads(meta.read_text()).get("pdf") == str(pdf) and json.loads((d / "notes.json").read_text()):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+class Builder:
+    """Rebuild a LaTeX PDF from the reader once its sources have changed (after Finish round the edits
+    Claude made during the round are on disk, but nothing has run latexmk yet).
+
+    Only for a PDF latexmk built inside a project with a .latexmkrc: the project is the nearest folder
+    above the PDF holding one (never the home folder's own), and latexmk runs there on the main .tex its
+    database (<pdf stem>.fdb_latexmk beside the PDF) names. The sources are the ones in that database:
+    inside the project, outside the build folder, with no rule that generates them. A source counts as
+    changed when its md5 differs from the one recorded at the last build (mtime checked first, so a
+    poll costs a few stats), the test latexmk itself uses. So the button shows only when a rebuild
+    would change something. Never sets FORCE_BUILD: the project's guard has the last word."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jobs = {}   # pdf path -> {"running", "started", "finished", "ok", "message", "pdf_mtime"}
+        self.cache = {}  # fdb path -> (fdb mtime, parsed)
+
+    @staticmethod
+    def project_of(pdf: Path) -> Path | None:
+        home = Path.home().resolve()
+        for d in pdf.resolve().parents:
+            if d == home or d == d.parent:
+                return None
+            if (d / ".latexmkrc").is_file():
+                return d
+        return None
+
+    def _parse(self, fdb: Path):
+        """(main .tex relative to the project, [(source, mtime, size, md5)]) from latexmk's database."""
+        mt = fdb.stat().st_mtime
+        hit = self.cache.get(fdb)
+        if hit and hit[0] == mt:
+            return hit[1]
+        main, srcs, rule_ok = None, [], False
+        for line in fdb.read_text(errors="replace").splitlines():
+            if line.startswith("["):
+                m = re.match(r'\["([^"]+)"\] \S+ "([^"]*)" "([^"]*)"', line)
+                rule_ok = bool(m and m.group(1) in ("pdflatex", "lualatex", "xelatex", "latex")
+                               and m.group(2).endswith(".tex") and Path(m.group(3)).stem == fdb.stem)
+                if rule_ok:
+                    main = m.group(2)
+                continue
+            m = re.match(r'  "([^"]+)" (\S+) (\d+) ([0-9a-f]{32}) "([^"]*)"$', line)
+            if rule_ok and m and not m.group(5):  # a source no rule generates
+                srcs.append((m.group(1), float(m.group(2)), int(m.group(3)), m.group(4)))
+        out = (main, srcs)
+        self.cache[fdb] = (mt, out)
+        return out
+
+    def target(self, pdf: Path):
+        """(project folder, main .tex relative to it, changed sources) or None if the reader cannot
+        rebuild this PDF."""
+        project = self.project_of(pdf)
+        fdb = pdf.with_suffix(".fdb_latexmk")
+        if not project or not fdb.is_file():
+            return None
+        try:
+            main, srcs = self._parse(fdb)
+        except OSError:
+            return None
+        if not main or not (project / main).is_file():
+            return None
+        build = pdf.parent.resolve()
+        changed = []
+        for name, mtime, size, md5 in srcs:
+            f = (project / name).resolve()
+            if not f.is_relative_to(project) or f.is_relative_to(build):
+                continue
+            try:
+                st = f.stat()
+            except OSError:
+                continue  # a deleted file: whatever \input it changed too
+            if abs(st.st_mtime - mtime) < 1e-3 and st.st_size == size:
+                continue
+            if st.st_size != size or hashlib.md5(f.read_bytes()).hexdigest() != md5:
+                changed.append(name)
+        return project, main, changed
+
+    def state(self, pdf: Path, notes_here: bool) -> dict | None:
+        """For /api/state: whether to offer a rebuild, and how the last one went."""
+        t = self.target(pdf)
+        if not t:
+            return None
+        job = self.jobs.get(str(pdf), {})
+        try:
+            live = pdf.stat().st_mtime
+        except OSError:
+            return None
+        failed = job.get("ok") is False and job.get("pdf_mtime") == live  # the last try changed nothing
+        stale = bool(t[2]) or failed
+        return {"stale": stale, "changed": t[2][:5], "blocked": stale and (notes_here or open_round_with_notes(pdf)),
+                **{k: job[k] for k in ("running", "started", "finished", "ok", "message") if k in job}}
+
+    def start(self, pdf: Path) -> dict:
+        t = self.target(pdf)
+        if not t:
+            return {"error": "the reader cannot rebuild this PDF (no .latexmkrc above it, or not built by latexmk)"}
+        project, main, _ = t
+        with self.lock:
+            # One build per project at a time: two latexmk runs would share the build folder.
+            if any(j.get("running") and j.get("project") == str(project) for j in self.jobs.values()):
+                return {"error": "a build is already running in " + project.name}
+            job = self.jobs[str(pdf)] = {"running": True, "started": time.time(), "project": str(project),
+                                         "pdf_mtime": pdf.stat().st_mtime}
+        threading.Thread(target=self._run, args=(pdf, project, main, job), daemon=True).start()
+        return {"ok": True, "started": job["started"], "command": f"latexmk {main}", "cwd": str(project)}
+
+    def _run(self, pdf: Path, project: Path, main: str, job: dict):
+        env = {k: v for k, v in os.environ.items() if k != "FORCE_BUILD"}
+        env["PATH"] = "/Library/TeX/texbin:/usr/local/bin:/opt/homebrew/bin:" + env.get("PATH", "")
+        exe = shutil.which("latexmk", path=env["PATH"]) or "latexmk"
+        try:
+            r = subprocess.run([exe, main], cwd=project, env=env, capture_output=True, text=True,
+                               errors="replace", timeout=900, stdin=subprocess.DEVNULL)
+            code, out = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except Exception as e:
+            code, out = -1, f"latexmk did not run: {e}"
+        try:
+            same = pdf.stat().st_mtime == job["pdf_mtime"]
+        except OSError:
+            same = True
+        ok, msg = code == 0, ""
+        if "NOT BUILDING" in out:
+            ok = False
+            msg = "Not rebuilt: " + " ".join(l.strip() for l in out.splitlines()
+                                             if "NOT BUILDING" in l).replace("latexmk: NOT BUILDING. ", "")
+        elif not ok:
+            # nonstopmode: TeX usually still writes a PDF, so it reloads; the errors must still be seen.
+            head = "Build failed" if same else "Rebuilt, with errors"
+            msg = f"{head} (latexmk exit {code}):\n" + "\n".join(self.errors(pdf, out))
+            ok = None if not same else False  # None: a new PDF despite errors (not worth a retry button)
+        else:
+            msg = "Built, but the PDF did not change" if same else "Rebuilt"
+        print(f"rebuild {pdf.name}: {code} {msg.splitlines()[0] if msg else ''}", flush=True)
+        with self.lock:
+            job.update(running=False, finished=time.time(), ok=ok, message=msg)
+
+    @staticmethod
+    def errors(pdf: Path, out: str, n=5) -> list[str]:
+        """The last error lines of the TeX log (file:line:error, or ! lines), else of latexmk's output."""
+        try:
+            log = pdf.with_suffix(".log").read_text(errors="replace").splitlines()
+        except OSError:
+            log = []
+        errs = [l.strip() for l in log if re.match(r"^(\S+:\d+: |! )", l)]
+        if not errs:
+            errs = [l.strip() for l in out.splitlines() if l.strip()]
+        return list(dict.fromkeys(errs))[-n:]
 
 
 class Session:
@@ -466,7 +632,8 @@ def same_draft(a: Path, b: Path) -> bool:
     return a.parent == b.parent and cut(a) == cut(b)
 
 
-def make_handler(tabs: Tabs, worker: Worker):
+def make_handler(tabs: Tabs, worker: Worker, builder: Builder | None = None):
+    builder = builder or Builder()
     # Every request names its tab (?tab=<id>); each tab has its own Session (None until a PDF is
     # opened). Finishing a round or opening another PDF swaps in a different one. Notes are on disk.
     class H(BaseHTTPRequestHandler):
@@ -523,6 +690,7 @@ def make_handler(tabs: Tabs, worker: Worker):
                     "notes": notes,
                     "synctex": has_sync and Path(synctex_exe()).exists(),
                     "recent": recent_list(),
+                    "build": builder.state(session.pdf, bool(notes)),
                 })
             if not session:
                 return self._send(404, {"error": "no PDF open"})
@@ -611,6 +779,12 @@ def make_handler(tabs: Tabs, worker: Worker):
                 else:
                     subprocess.Popen(["xdg-open", str(session.pdf.parent)])
                 return self._send(200, {"ok": True})
+            if u.path == "/api/rebuild":
+                # The Rebuild PDF button: latexmk in the background, the poll loop reloads the PDF.
+                if session.load():
+                    return self._send(409, {"error": "this round has notes: finish it first, so the pins stay put"})
+                r = builder.start(session.pdf)
+                return self._send(409 if "error" in r else 200, r)
             if u.path == "/api/finish":
                 # Close the round at once and hand it on: the worker finishes the transcripts and
                 # writes feedback.md in the background, and process.py (run by the skill) waits for it.
@@ -691,9 +865,10 @@ def main():
     print(f"--- start {datetime.now():%Y-%m-%d %H:%M:%S} pid {os.getpid()} port {a.port}", flush=True)
     tabs = Tabs()
     worker = Worker()
+    builder = Builder()
     # Bind before touching any round: a second copy must not resume rounds the first one owns.
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(tabs, worker))
+        srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(tabs, worker, builder))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"port {a.port} is already in use (another reader running?), not starting a second one")

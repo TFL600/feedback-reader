@@ -40,7 +40,10 @@ a reply belongs to.
    the edits, asks only about the ambiguous ones and logs every before/after pair. A rebuilt PDF
    reloads in the reader by itself, ready for the next round. Pins never move under you: if the PDF
    is rebuilt while a round has notes, a banner says so and the new version loads after *Finish
-   round* (or when you click the banner).
+   round* (or when you click the banner). Once no round with notes is open, a *Rebuild PDF* button
+   appears whenever the sources differ from latexmk's record of the last build: it runs `latexmk` in
+   the project (the folder with the `.latexmkrc` above the PDF) and the new PDF reloads, without
+   going through the agent. A build guard in that `.latexmkrc` still has the last word.
 
 It also works on PDFs that are not LaTeX (a Word export, a co-author's draft, an AI answer): notes
 still carry the clicked text, so the agent can find the passage.
