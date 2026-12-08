@@ -85,7 +85,8 @@ kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 #general .editor{position:static}
 #side{width:300px;flex:none;position:sticky;top:51px;max-height:calc(100vh - 51px);overflow:auto;padding:12px;border-left:1px solid var(--line);background:var(--panel)}
 /* The » button folds the notes list to a thin strip at the side (remembered); « opens it again. */
-#sideFold{float:right;margin:-3px -4px 0 6px;padding:0 7px;line-height:20px}
+/* It and the list's heading stay at the top while a long list scrolls (sticky inside #side). */
+#sideFold{float:right;margin:-3px -4px 0 6px;padding:0 7px;line-height:20px;position:sticky;top:0;z-index:3}
 #sideFold .n{display:none}
 @media (min-width:1001px){body.sidefold #side{width:36px;padding:10px 4px;overflow:hidden}body.sidefold #sideBody{display:none}
 	body.sidefold #sideFold{float:none;margin:0;padding:3px 0;width:100%;line-height:1.3}body.sidefold #sideFold .n{display:block;font-size:11px;color:var(--muted)}}
@@ -93,7 +94,7 @@ kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 #newver{position:fixed;top:calc(var(--hh,51px) + 8px);left:50%;transform:translateX(-50%);z-index:19;max-width:calc(100vw - 32px);background:var(--panel);color:var(--ink);border:1px solid var(--line);border-left:4px solid var(--warn);border-radius:6px;padding:4px 12px;font-size:12px;box-shadow:0 2px 8px #0002;cursor:pointer}
 #newver[hidden]{display:none}
 #newver u{color:var(--accent)}
-#side h3{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+#side h3{margin:-12px -12px 8px;padding:12px 12px 6px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);position:sticky;top:-12px;z-index:2;background:var(--panel)}
 .item{padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer}
 .item .src{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted)}
 .item .txt{margin-top:2px}
