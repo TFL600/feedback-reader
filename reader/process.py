@@ -56,7 +56,7 @@ def is_silence(text: str) -> bool:
 
 
 def transcribe(audio: Path, glossary: Path | None = None) -> str:
-    env = dict(os.environ, WHISPER_LANG=os.environ.get("WHISPER_LANG", "en"))
+    env = dict(os.environ, WHISPER_LANG=os.environ.get("WHISPER_LANG", "en"), DICTATION_SOURCE=os.environ.get("DICTATION_SOURCE", "reader"))
     gl = glossary or GLOSSARY
     if gl and gl.exists():
         env["WHISPER_EXTRA"] = str(gl)

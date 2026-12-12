@@ -99,7 +99,8 @@ The ones worth knowing: `FR_PROJECT` (a LaTeX project whose PDFs get source line
 | `bin/open-reader` | start the reader if needed and open a PDF in the right tab |
 | `bin/md-to-reader`, `bin/email-to-reader` | render markdown drafts (or one email per page) to PDF and open them |
 | `bin/whisper-transcribe` | headless whisper.cpp for one clip |
-| `bin/dictation` | the dictation dictionary: Whisper prompt, corrections, `add-term`, `add-fix` |
+| `bin/dictation` | the dictation dictionary: ranked Whisper prompt, corrections, usage log, `stats --prune` |
+| `bin/dictate` | system-wide hotkey dictation with the same dictionary, laid out by a local model ([docs/hotkey-dictation.md](docs/hotkey-dictation.md)) |
 | `skills/apply-feedback` | the Claude Code skill that applies a round, installed by `install.sh` |
 | `examples/demo.tex` | the one-page document in the screenshots |
 | `tests/test_reader.py` | unit and integration tests, standard library only, run on every push |

@@ -9,6 +9,7 @@
 #   WHISPER_LANG       language code        default auto (short clips are often misdetected:
 #                                           the reader sets en unless told otherwise)
 #   WHISPER_EXTRA      file of priority terms, one per line (the document's glossary)
+#   DICTATION_SOURCE   label for the dictionary usage log  default transcribe
 # The dictation dictionary (bin/dictation) biases Whisper towards its Terms and fixes its
 # Corrections afterwards. Fine for voice notes; for long multi-speaker recordings use a tool
 # with diarization.
@@ -31,4 +32,4 @@ trap 'rm -f "$WAV" "${WAV%.wav}"' EXIT
 DICT="$HERE/dictation"
 PROMPT=$(python3 -I "$DICT" prompt ${WHISPER_EXTRA:+--extra "$WHISPER_EXTRA"} 2>/dev/null || true)
 "$WHISPER" -m "$MODEL" -l "${WHISPER_LANG:-auto}" -nt -np ${PROMPT:+--prompt "$PROMPT"} -f "$WAV" 2>/dev/null \
-	| sed 's/^ *//' | grep -v '^$' | python3 -I "$DICT" fix
+	| sed 's/^ *//' | grep -v '^$' | python3 -I "$DICT" fix --log "${DICTATION_SOURCE:-transcribe}"

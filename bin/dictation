@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
 """Dictation dictionary helper: one markdown file of Terms and Corrections for all local dictation.
 
-    dictation prompt [--extra terms.txt] [--max-chars 600]   Whisper --prompt string
-    dictation fix < transcript.txt                           apply the Corrections section
+    dictation prompt [--extra terms.txt] [--max-chars 600]   Whisper --prompt string (terms ranked by use)
+    dictation fix [--log SOURCE] < transcript.txt            apply the Corrections section (--log: record hits)
     dictation budget                                         what fits in the prompt, what is left out
     dictation add-term "CsSnI3" [--more]                     append a term (--more: to More terms)
     dictation add-fix "sees pebbly" "CsPbI3"                 append a correction
+    dictation remove "CsSnI3" | "sees pebbly"                delete a term or correction
+    dictation stats [--prune] [--min-uses 40] [--below 1]    hits per entry as a share of dictations
     dictation hint < hook.json                               Claude Code hook: flag Corrections found in the prompt
     dictation vibe [--restart]                               write the prompt into Vibe's settings
                                                              (add-term does this itself when the prompt changes)
 
 The dictionary is $FR_DICTIONARY (default ~/.feedback-reader/dictionary.md); see
 dictionary.example.md for the format. A missing dictionary means no prompt and no corrections.
+
+Usage log: $FR_DICTATION_LOG (default ~/.feedback-reader/dictation-usage.jsonl), one line per
+dictation with the terms that appear in it and the corrections that fired, plus a sidecar
+(*.seen.json) with the date each entry was first seen. The prompt ranks terms by hits in the last
+90 days; `stats` measures every entry against the number of dictations since it was added, so a
+quiet month (travel, no dictating) never makes an entry look unused.
 Stdlib only.
 """
 import os
 import argparse
+import datetime
+import json
 import re
 import sys
 from pathlib import Path
@@ -59,14 +69,152 @@ def sections():
 
 
 def ordered_terms(extra=()):
-    """Document terms, then Terms, then More terms, without duplicates: the prompt priority order."""
-    sec, seen, terms = sections(), set(), []
-    for t in list(extra) + sec["terms"] + sec["more"]:
-        k = t.lower()
-        if k not in seen:
-            seen.add(k)
-            terms.append(t)
-    return terms
+    """Document terms first, then Terms and More terms ranked by recent hits, without duplicates:
+    the prompt priority order. Ties keep file order (Terms before More terms), so with no usage
+    log this is exactly the file order. An entry added in the last 30 days counts as one hit, so a
+    new term gets into the prompt before it has had a chance to be heard."""
+    sec, seen, doc, rest = sections(), set(), [], []
+    for t in extra:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            doc.append(t)
+    for t in sec["terms"] + sec["more"]:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            rest.append(t)
+    hits, first = _recent_hits(90), _seen()
+    new_after = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+
+    def score(t):
+        h = hits.get("t:" + t.lower(), 0)
+        return max(h, 1) if first.get("t:" + t.lower(), "") >= new_after else h
+
+    order = {t: i for i, t in enumerate(rest)}
+    return doc + sorted(rest, key=lambda t: (-score(t), order[t]))
+
+
+# ---- usage log ---------------------------------------------------------------------------------
+
+LOG = Path(_setting("FR_DICTATION_LOG") or Path(_setting("FR_HOME") or Path.home() / ".feedback-reader") / "dictation-usage.jsonl").expanduser()
+SEEN = LOG.with_suffix(".seen.json")
+CLAUDE = "claude"  # hint-hook source: counts as a hit, never as a dictation (prompts are mostly typed)
+
+
+def _keys():
+    sec = sections()
+    return ["t:" + t.lower() for t in sec["terms"] + sec["more"]] + ["c:" + a.lower() for a, _ in sec["corrections"]]
+
+
+def _seen():
+    try:
+        return json.loads(SEEN.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _events():
+    try:
+        lines = LOG.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for l in lines:
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            pass
+    return out
+
+
+def _recent_hits(days):
+    since = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat(timespec="seconds")
+    hits = {}
+    for e in _events():
+        if e.get("t", "") >= since:
+            for k in e.get("hits", []):
+                hits[k] = hits.get(k, 0) + 1
+    return hits
+
+
+def _term_hits(text):
+    sec = sections()
+    return ["t:" + t.lower() for t in dict.fromkeys(sec["terms"] + sec["more"])
+            if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", text, flags=re.I)]
+
+
+def log_use(source, hits):
+    """Append one dictation (or, for the hint hook, one prompt with hits) and date new entries.
+    Logging must never break a transcription, so every failure is swallowed."""
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        if source == CLAUDE and not hits:
+            return
+        with LOG.open("a") as f:
+            f.write(json.dumps({"t": datetime.datetime.now().isoformat(timespec="seconds"),
+                                "src": source, "hits": sorted(set(hits))}) + "\n")
+        first, today, changed = _seen(), datetime.date.today().isoformat(), False
+        for k in _keys():
+            if k not in first:
+                first[k], changed = today, True
+        if changed:
+            SEEN.write_text(json.dumps(first, indent=0, sort_keys=True))
+    except Exception:
+        pass
+
+
+def stats(prune=False, min_uses=40, below=1.0, min_days=30):
+    """Per entry: dictations since it was first seen, hits among them, hit rate, last hit. With
+    --prune only the candidates for removal: at least min_uses dictations and min_days since it was
+    added, a hit rate under `below` percent, and no hit in a Claude prompt in that time."""
+    events, first, sec = _events(), _seen(), sections()
+    dictations = [e for e in events if e.get("src") != CLAUDE]
+    today = datetime.date.today()
+    rows = []
+    entries = [("term", t, "t:" + t.lower()) for t in sec["terms"]] + \
+              [("more", t, "t:" + t.lower()) for t in sec["more"]] + \
+              [("fix", f"{a} -> {b}", "c:" + a.lower()) for a, b in sec["corrections"]]
+    for kind, label, k in entries:
+        since = first.get(k, today.isoformat())
+        uses = [e for e in dictations if e["t"][:10] >= since]
+        hit = [e for e in uses if k in e.get("hits", [])]
+        claude = [e for e in events if e.get("src") == CLAUDE and e["t"][:10] >= since and k in e.get("hits", [])]
+        rate = 100.0 * len(hit) / len(uses) if uses else None
+        last = max((e["t"][:10] for e in hit + claude), default="-")
+        age = (today - datetime.date.fromisoformat(since)).days
+        rows.append((kind, label, len(uses), len(hit), rate, len(claude), last, age))
+    print(f"{len(dictations)} dictations logged since {min((e['t'][:10] for e in dictations), default='-')}"
+          f" ({LOG}); {sum(1 for e in events if e.get('src') == CLAUDE)} Claude prompts with hits.")
+    if prune:
+        rows = [r for r in rows if r[2] >= min_uses and r[7] >= min_days and r[4] is not None and r[4] < below and not r[5]]
+        if not rows:
+            print(f"No removal candidates (need {min_uses}+ dictations and {min_days}+ days since added, under {below:g}% hits).")
+            return
+        print(f"{len(rows)} removal candidates (under {below:g}% of dictations since added, {min_uses}+ dictations, {min_days}+ days):")
+    else:
+        rows.sort(key=lambda r: (r[4] is None, -(r[4] or 0)))
+    print("| Section | Entry | Dictations since added | Hits | Hit rate | Claude hits | Last hit |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
+    for kind, label, uses, hit, rate, claude, last, _ in rows:
+        print(f"| {kind} | {label} | {uses} | {hit} | {'-' if rate is None else f'{rate:.1f}%'} | {claude} | {last} |")
+
+
+def remove(entry):
+    """Delete a term (by text) or a correction (by its heard side, or `heard -> meant`)."""
+    if not DICT.exists():
+        return False
+    want = entry.strip().lower()
+    lines, out, gone = DICT.read_text().splitlines(), [], False
+    for l in lines:
+        if l.startswith("- "):
+            item = l[2:].strip()
+            heard = item.split("->", 1)[0].strip() if "->" in item else None
+            if item.lower() == want or (heard is not None and heard.lower() == want):
+                gone = True
+                continue
+        out.append(l)
+    if gone:
+        DICT.write_text("\n".join(out) + "\n")
+    return gone
 
 
 def fit(extra=(), max_chars=600):
@@ -107,15 +255,20 @@ def _cased(term):
     return not (term.isalpha() and term.isupper() and _english(term))
 
 
-def fix(text):
+def fix(text, log=None):
     # Whisper sometimes returns a whole clip in capitals. Bring it back to sentence case first,
     # the term pass below then restores acronyms and formulas.
     letters = [c for c in text if c.isalpha()]
     if len(letters) > 8 and sum(c.isupper() for c in letters) / len(letters) > 0.8:
         text = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text.lower())
     # Longest first, so a longer entry wins over a shorter overlapping one.
+    fired = []
     for a, b in sorted(sections()["corrections"], key=lambda p: -len(p[0])):
-        text = re.sub(r"(?<!\w)" + re.escape(a) + r"(?!\w)", b, text, flags=re.I)
+        text, n = re.subn(r"(?<!\w)" + re.escape(a) + r"(?!\w)", b, text, flags=re.I)
+        if n and a.lower() != b.lower():
+            fired.append("c:" + a.lower())
+    if log and text.strip():
+        log_use(log, fired + _term_hits(text))
     # Canonical casing for cased terms: "cspbbr3" or "CSPBBR3" -> "CsPbBr3", "mace" -> "MACE".
     sec = sections()
     for t in sorted((t for t in sec["terms"] + sec["more"] if _cased(t)), key=len, reverse=True):
@@ -147,6 +300,7 @@ def hint(prompt):
         if a.lower() != b.lower() and re.search(r"(?<!\w)" + re.escape(a) + r"(?!\w)", prompt, flags=re.I):
             if (a, b) not in hits:
                 hits.append((a, b))
+    log_use(CLAUDE, ["c:" + a.lower() for a, _ in hits])
     if hits:
         print(f"Possible dictation mishearings ({DICT.name}). Read these as the right-hand"
               " word where the context fits: " + "; ".join(f"{a} -> {b}" for a, b in hits[:15]) + ".")
@@ -295,8 +449,16 @@ def main():
     p = sub.add_parser("prompt")
     p.add_argument("--extra", type=Path, help="file with one priority term per line")
     p.add_argument("--max-chars", type=int, default=600)
-    sub.add_parser("fix")
+    x = sub.add_parser("fix")
+    x.add_argument("--log", metavar="SOURCE", help="record this dictation's hits in the usage log")
     sub.add_parser("hint")
+    r = sub.add_parser("remove")
+    r.add_argument("entry")
+    s = sub.add_parser("stats")
+    s.add_argument("--prune", action="store_true", help="only the removal candidates")
+    s.add_argument("--min-uses", type=int, default=40)
+    s.add_argument("--min-days", type=int, default=30)
+    s.add_argument("--below", type=float, default=1.0, help="hit rate threshold, percent")
     b = sub.add_parser("budget")
     b.add_argument("--extra", type=Path)
     t = sub.add_parser("add-term")
@@ -312,7 +474,12 @@ def main():
         extra = [l.strip() for l in a.extra.read_text().splitlines() if l.strip()] if a.extra else []
         print(build_prompt(extra, a.max_chars))
     elif a.cmd == "fix":
-        sys.stdout.write(fix(sys.stdin.read()))
+        sys.stdout.write(fix(sys.stdin.read(), log=a.log))
+    elif a.cmd == "remove":
+        if not remove(a.entry):
+            sys.exit(f"not in the dictionary: {a.entry}")
+    elif a.cmd == "stats":
+        stats(a.prune, a.min_uses, a.below, a.min_days)
     elif a.cmd == "hint":
         import json
         try:

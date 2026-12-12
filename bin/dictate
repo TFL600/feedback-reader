@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Hotkey dictation, all local: whisper.cpp with the dictation dictionary (ranked terms as prompt,
+every correction afterwards), then a small local model (Ollama) lays the text out (paragraphs,
+greeting and sign-off lines for an email) without changing the words. Prints the result.
+A hotkey drives it: docs/hotkey-dictation.md has the Hammerspoon binding that records, calls
+this and pastes at the cursor.
+
+    dictate warm                                   load the formatting model (call when recording starts)
+    dictate wav <16kHz-mono.wav> [--app NAME] [--title TITLE] [--raw]
+    dictate format [--app NAME] [--title TITLE] < text
+
+Settings (environment first, then ~/.feedback-reader/config.env):
+  FR_WHISPER_MODEL   whisper model                default ~/.cache/whisper/ggml-large-v3-turbo.bin
+  FR_DICTATE_LANG    whisper language             default en
+  FR_DICTATE_MODEL   Ollama model                 default gemma3:4b ("none": no formatting)
+  FR_DICTATE_STYLE   extra formatter instruction, e.g. "British spelling. No em dashes."
+  OLLAMA_HOST        Ollama server                default http://127.0.0.1:11434
+Short dictations (under 25 words) skip the model: punctuation and spoken "new line" only.
+If the model's output drops or invents words, the unformatted text is used instead.
+Stdlib only.
+"""
+import argparse
+import difflib
+import importlib.machinery
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("dictation", str(HERE / "dictation"))
+_spec = importlib.util.spec_from_loader("dictation", _loader)
+dictation = importlib.util.module_from_spec(_spec)
+_loader.exec_module(dictation)
+setting = dictation._setting
+
+MODEL = setting("FR_DICTATE_MODEL") or "gemma3:4b"
+LANG = setting("FR_DICTATE_LANG") or "en"
+STYLE = setting("FR_DICTATE_STYLE") or ""
+HOST = (setting("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+if not HOST.startswith("http"):
+    HOST = "http://" + HOST
+WHISPER_MODEL = Path(setting("FR_WHISPER_MODEL") or Path.home() / ".cache/whisper/ggml-large-v3-turbo.bin").expanduser()
+MIN_WORDS = 25
+FILLERS = {"um", "uh", "erm", "er", "ah", "hmm", "mm"}
+
+SYSTEM = """You lay out dictated text so it can be pasted straight in. Reply with the laid-out text only: no preamble, no quotes, no comments.
+
+Keep the speaker's words. Never rephrase, summarise, translate, answer, or add anything. You may only:
+- fix punctuation and capital letters
+- drop filler words (um, uh) and a false start the speaker immediately corrects
+- add line breaks: split into paragraphs where the topic changes, and keep any line breaks already there
+- if it is an email or letter: put the greeting on its own line ("Hi Sam,"), a blank line, the body paragraphs, a blank line, then the sign-off on its own line and the name on the line under it ("Best,", then the name)
+- if it is a chat message: no email layout, one paragraph unless it is long
+- if the speaker lists several things, you may put them as a list with "- " bullets"""
+
+
+def words(text):
+    return [w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in FILLERS]
+
+
+def spoken_breaks(text):
+    """'new paragraph' and 'new line' said aloud become line breaks."""
+    text = re.sub(r"[,.]?\s*\bnew paragraph\b[,.]?\s*", "\n\n", text, flags=re.I)
+    text = re.sub(r"[,.]?\s*\bnew line\b[,.]?\s*", "\n", text, flags=re.I)
+    return re.sub(r"\n(\w)", lambda m: "\n" + m.group(1).upper(), text).strip()
+
+
+def ollama(payload, timeout=60):
+    req = urllib.request.Request(HOST + "/api/chat", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def warm():
+    if MODEL == "none":
+        return
+    try:  # an empty chat loads the model and keeps it in memory for 30 minutes
+        ollama({"model": MODEL, "messages": [], "keep_alive": "30m"}, timeout=120)
+    except Exception as e:
+        print(f"dictate: could not load {MODEL}: {e}", file=sys.stderr)
+
+
+def layout(text, app="", title=""):
+    text = spoken_breaks(text)
+    if MODEL == "none" or len(words(text)) < MIN_WORDS:
+        return text
+    where = app + (f" (window: {title})" if title else "") if app else "an unknown app"
+    system = SYSTEM + (f"\n\nHouse style: {STYLE}" if STYLE else "")
+    try:
+        t0 = time.time()
+        r = ollama({"model": MODEL, "stream": False, "keep_alive": "30m",
+                    "options": {"temperature": 0},
+                    "messages": [{"role": "system", "content": system},
+                                 {"role": "user", "content": f"It will be pasted into {where}.\n\nDictated text:\n{text}"}]})
+        out = r["message"]["content"].strip().strip('"').strip()
+        print(f"dictate: formatted in {time.time() - t0:.1f}s", file=sys.stderr)
+    except Exception as e:
+        print(f"dictate: formatting skipped ({e})", file=sys.stderr)
+        return text
+    # The model may only move words around lines, not change them. Allow for a little punctuation
+    # and filler drift; anything more and the plain transcript is safer.
+    ratio = difflib.SequenceMatcher(None, words(text), words(out), autojunk=False).ratio()
+    if ratio < 0.9:
+        print(f"dictate: formatter changed the words (match {ratio:.2f}), using the plain text", file=sys.stderr)
+        return text
+    return out
+
+
+def transcribe(wav):
+    whisper = subprocess.run(["which", "whisper-cli"], capture_output=True, text=True).stdout.strip() or "/opt/homebrew/bin/whisper-cli"
+    cmd = [whisper, "-m", str(WHISPER_MODEL), "-l", LANG, "-nt", "-np", "-f", str(wav)]
+    prompt = dictation.build_prompt()
+    if prompt != "Glossary: .":
+        cmd += ["--prompt", prompt]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"dictate: whisper failed: {r.stderr.strip()[-300:]}")
+    text = " ".join(l.strip() for l in r.stdout.splitlines() if l.strip())
+    print(f"dictate: transcribed in {time.time() - t0:.1f}s", file=sys.stderr)
+    # Whisper's stock output for silence
+    if re.fullmatch(r"\W*(\[[^\]]*\]|\([^)]*\)|thank you\.?|you)\W*", text, flags=re.I):
+        return ""
+    return dictation.fix(text, log="hotkey")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("warm")
+    w = sub.add_parser("wav")
+    w.add_argument("wav", type=Path)
+    f = sub.add_parser("format")
+    for p in (w, f):
+        p.add_argument("--app", default="")
+        p.add_argument("--title", default="")
+    w.add_argument("--raw", action="store_true", help="no formatting model")
+    a = ap.parse_args()
+    if a.cmd == "warm":
+        warm()
+    elif a.cmd == "format":
+        sys.stdout.write(layout(sys.stdin.read().strip(), a.app, a.title))
+    else:
+        text = transcribe(a.wav)
+        if text:
+            sys.stdout.write(spoken_breaks(text) if a.raw else layout(text, a.app, a.title))
+
+
+if __name__ == "__main__":
+    main()
