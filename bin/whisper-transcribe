@@ -19,7 +19,9 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 VIBE_MODEL="$HOME/Library/Application Support/github.com.thewh1teagle.vibe/ggml-large-v3-turbo.bin"
 MODEL="${FR_WHISPER_MODEL:-$HOME/.cache/whisper/ggml-large-v3-turbo.bin}"
 [ -f "$MODEL" ] || [ -n "${FR_WHISPER_MODEL:-}" ] || [ ! -f "$VIBE_MODEL" ] || MODEL="$VIBE_MODEL"
-FFMPEG=$(command -v ffmpeg || echo /Applications/Vibe.app/Contents/MacOS/ffmpeg)
+# Homebrew's ffmpeg even when the caller's PATH lacks it (a reader started from a launcher);
+# Vibe's bundled copy only as a last resort.
+FFMPEG=$(command -v ffmpeg || ls /opt/homebrew/bin/ffmpeg /usr/local/bin/ffmpeg /Applications/Vibe.app/Contents/MacOS/ffmpeg 2>/dev/null | head -1)
 WHISPER=$(command -v whisper-cli) || { echo "whisper-cli missing: brew install whisper-cpp" >&2; exit 1; }
 [ -x "$FFMPEG" ] || { echo "ffmpeg missing: brew install ffmpeg" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "model missing: $MODEL (set FR_WHISPER_MODEL; see README)" >&2; exit 1; }
