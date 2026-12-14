@@ -83,6 +83,23 @@ kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 .recdot.rec{background:var(--rec);animation:pulse 1s infinite}
 #general{position:fixed;left:16px;bottom:16px;z-index:15;width:360px}
 #general .editor{position:static}
+/* Contents: the PDF's own outline (hyperref bookmarks), on the left, for long documents only. A click
+   scrolls the page to that heading; the heading being read is marked. « folds it to a strip (remembered). */
+#toc{width:260px;flex:none;position:sticky;top:var(--hh,51px);max-height:calc(100vh - var(--hh,51px));overflow:auto;padding:8px 6px 24px;border-right:1px solid var(--line);background:var(--panel);font-size:13px}
+#toc[hidden]{display:none}
+#tocHead{display:flex;align-items:center;gap:6px;position:sticky;top:-8px;z-index:2;margin:-8px -6px 4px;padding:8px 6px 6px;background:var(--panel)}
+#tocHead h3{flex:1;margin:0 0 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+#tocFold{padding:0 7px;line-height:20px}
+.toci{display:flex;gap:6px;width:100%;text-align:left;border:0;border-radius:4px;background:none;padding:3px 6px;white-space:normal;line-height:1.3}
+.toci:hover{background:var(--bg)}
+.toci .no{flex:none;color:var(--muted);font-variant-numeric:tabular-nums}
+.toci.d0{font-weight:600;margin-top:8px}.toci.d0:first-child{margin-top:0}
+.toci.d1{padding-left:16px}
+.toci.d2{padding-left:30px;font-size:12px;color:var(--muted)}
+.toci.cur{background:#00214718;color:var(--accent)}.toci.cur .no{color:var(--accent)}
+@media (prefers-color-scheme:dark){.toci.cur{background:#8fb3ff22}}
+@media (min-width:1001px){body.tocfold #toc{width:36px;padding:8px 4px;overflow:hidden}body.tocfold #tocHead{margin:0;padding:0}
+	body.tocfold #tocHead h3,body.tocfold #tocBody{display:none}body.tocfold #tocFold{width:100%;padding:3px 0}}
 #side{width:300px;flex:none;position:sticky;top:51px;max-height:calc(100vh - 51px);overflow:auto;padding:12px;border-left:1px solid var(--line);background:var(--panel)}
 /* The » button folds the notes list to a thin strip at the side (remembered); « opens it again. */
 /* It and the list's heading stay at the top while a long list scrolls (sticky inside #side). */
@@ -145,8 +162,11 @@ button.danger.on,button.danger:hover{background:var(--rec);color:#fff}
 #dropzone{position:fixed;inset:0;z-index:70;background:#00214799;color:#fff;display:none;align-items:center;justify-content:center;font-size:22px;font-weight:600}
 body.dragging #dropzone{display:flex}
 /* Narrow (portrait) screens hide the notes list; the Notes button slides it in over the page. */
-#sideBtn{display:none}
-@media (max-width:1000px){#side{display:none}#sideBtn{display:inline-block}#sideFold{display:none}
+#sideBtn,#tocBtn{display:none}
+@media (max-width:1000px){#toc{display:none}#tocBtn:not([hidden]){display:inline-block}#tocFold{display:none}
+	body.showtoc #toc:not([hidden]){display:block;position:fixed;left:0;top:var(--hh,51px);bottom:0;max-height:none;width:min(320px,90vw);z-index:18;box-shadow:4px 0 16px #0003}
+	body.showtoc #tocBtn{background:var(--accent);color:#fff;border-color:var(--accent)}
+#side{display:none}#sideBtn{display:inline-block}#sideFold{display:none}
 	body.showside #side{display:block;position:fixed;right:0;top:var(--hh,51px);bottom:0;max-height:none;width:min(340px,90vw);z-index:18;box-shadow:-4px 0 16px #0003}
 	body.showside #sideBtn{background:var(--accent);color:#fff;border-color:var(--accent)}}
 </style>
@@ -160,6 +180,7 @@ body.dragging #dropzone{display:flex}
 		<select id="devSel"></select>
 	</div>
 	<div class="r">
+		<button id="tocBtn" hidden title="Show or hide the contents">☰ Contents</button>
 		<button id="sideBtn" title="Show or hide the notes list">☰ Notes <span id="count2">0</span></button>
 		<button id="genBtn" hidden title="General remark, spoken (not tied to a place)">🎙️ General</button>
 		<button id="genTextBtn" title="General remark, typed or pasted: never records">⌨ General</button>
@@ -170,6 +191,7 @@ body.dragging #dropzone{display:flex}
 	</div>
 </header>
 <div id="layout">
+	<aside id="toc" hidden><div id="tocHead"><h3>Contents</h3><button id="tocFold"></button></div><div id="tocBody"></div></aside>
 	<div id="pages"></div>
 	<aside id="side"><button id="sideFold"></button><div id="sideBody"><h3><span id="count">0</span> notes · <span id="sess" class="muted"></span></h3>
 		<div id="selbar"><button id="selAll">Select all</button><button id="selDel" class="danger" hidden>Delete selected</button><button id="selClear" hidden>Clear</button></div>
@@ -346,7 +368,7 @@ const stateUrl = () => "/api/state?busy=" + (S.active ? 1 : 0) + (S.pdfPath ? "&
 async function loadPdf(opts = {}) {
 	const st = await api(stateUrl());
 	S.recent = st.recent || [];
-	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); updateMicUi(); updateBuild(null); showEmpty(); return; }
+	if (!st.pdf) { S.pdf = null; S.pdfPath = null; S.sig = sigOf(st); S.toc = []; showToc(false); updateMicUi(); updateBuild(null); showEmpty(); return; }
 	$("#docname").textContent = st.pdf;  // no jargon about source links: notes work either way
 	$("#docname").textContent = "📁 " + $("#docname").textContent;
 	$("#docname").title = "Show in Finder\n" + (st.pdf_path || "");
@@ -358,8 +380,10 @@ async function loadPdf(opts = {}) {
 	S.pdf = await pdfjsLib.getDocument({ url: U("/doc.pdf?v=" + v + "&t=" + Date.now()) }).promise;
 	S.pages = [];
 	for (let i = 1; i <= S.pdf.numPages; i++) S.pages.push({ num: i, page: await S.pdf.getPage(i), text: null });
+	await buildToc();  // before fitScale: the contents column takes width from the pages
 	if (!S.scale) S.scale = fitScale();
 	await render();
+	numberToc(S.pdf);
 	renderList(); updateMicUi();
 	setStale(v !== st.pdf_mtime);
 	updateBuild(st.build);
@@ -638,6 +662,133 @@ function updFold() {
 document.body.classList.toggle("sidefold", !!store.get("fr-side-folded", false));
 $("#sideFold").onclick = () => { store.set("fr-side-folded", document.body.classList.toggle("sidefold")); updFold(); updHbar(); };
 updFold();
+
+// ---------- contents: the PDF's own outline (hyperref writes it from \chapter, \section, ...) ----------
+// Shown only for long documents that have one: chapters, sections and subsections, each a jump to the
+// heading. It never touches notes or pins; a reload or another PDF rebuilds it.
+const TOC_MIN_PAGES = 10, TOC_DEPTH = 3;
+const NUM_RE = /^\s*((?:\d+|[A-Z])(?:\.\d+)*)\.?\s+(?=\S)/;  // "2.4 Title", "A.1 Title"
+function showToc(on) {
+	$("#toc").hidden = !on; $("#tocBtn").hidden = !on;
+	if (!on) document.body.classList.remove("showtoc");
+}
+// A destination's top edge in PDF points (null: the page top). [ref, {name}, ...args], see PDF 32000 12.3.2.2.
+function destTop(d) {
+	const k = d[1] && d[1].name, a = d.slice(2);
+	return k === "XYZ" ? a[1] : (k === "FitH" || k === "FitBH") ? a[0] : k === "FitR" ? a[3] : null;
+}
+async function buildToc() {
+	const pdf = S.pdf, flat = [];
+	let outline = [];
+	if (pdf.numPages >= TOC_MIN_PAGES) try { outline = (await pdf.getOutline()) || []; } catch (e) {}
+	(function walk(list, depth) {
+		for (const it of list) { if (depth >= TOC_DEPTH) return; flat.push({ title: (it.title || "").trim(), dest: it.dest, depth }); walk(it.items || [], depth + 1); }
+	})(outline, 0);
+	for (const e of flat) {
+		try {
+			const d = typeof e.dest === "string" ? await pdf.getDestination(e.dest) : e.dest;
+			if (!Array.isArray(d)) continue;
+			e.page = typeof d[0] === "number" ? d[0] : await pdf.getPageIndex(d[0]);
+			e.top = destTop(d);
+		} catch (e2) {}
+	}
+	if (pdf !== S.pdf) return;  // another PDF loaded meanwhile
+	S.toc = flat.filter(e => e.page != null && e.page < S.pages.length && e.title);
+	S.toc.forEach(e => { const m = e.title.match(NUM_RE); if (m) { e.no = m[1]; e.title = e.title.slice(m[0].length); } });
+	showToc(S.toc.length >= 2);
+	renderToc();
+}
+function renderToc() {
+	const body = $("#tocBody"), keep = $("#toc").scrollTop;
+	body.innerHTML = "";
+	for (const e of S.toc) {
+		const b = document.createElement("button"); b.className = "toci d" + e.depth;
+		b.innerHTML = `<span class="no"></span><span class="t"></span>`;
+		b.querySelector(".no").textContent = e.no || ""; b.querySelector(".t").textContent = e.title;
+		b.title = `${e.no ? e.no + " " : ""}${e.title} · page ${e.page + 1}`;
+		b.onclick = () => gotoToc(e);
+		e.el = b; body.appendChild(b);
+	}
+	$("#toc").scrollTop = keep;
+	markToc();
+}
+// The heading's top on the page, in CSS pixels from the top of the page element.
+function tocY(e) {
+	const p = S.pages[e.page];
+	return e.top == null ? 0 : Math.max(0, p.vp.convertToViewportPoint(0, e.top)[1]);
+}
+function gotoToc(e) {
+	const p = S.pages[e.page]; if (!p || !p.el) return;
+	const hh = document.querySelector("header").offsetHeight;
+	window.scrollTo({ top: p.el.getBoundingClientRect().top + window.scrollY + tocY(e) - hh - 8, behavior: "instant" });
+	document.body.classList.remove("showtoc");
+	markToc(e);
+}
+// Mark the heading being read: the last one above a line just under the header.
+function markToc(force) {
+	if (!S.toc || !S.toc.length || $("#toc").hidden) return;
+	const line = document.querySelector("header").offsetHeight + 40;
+	let cur = null;
+	for (const e of S.toc) { const p = S.pages[e.page]; if (!p || !p.el) continue; if (p.el.getBoundingClientRect().top + tocY(e) <= line) cur = e; else break; }
+	cur = force || cur || S.toc[0];
+	for (const e of S.toc) e.el && e.el.classList.toggle("cur", e === cur);
+	const t = $("#toc"), b = cur && cur.el;
+	if (b && !document.body.classList.contains("tocfold")) {  // keep it in sight without scrolling the window
+		const top = b.offsetTop - $("#tocHead").offsetHeight, bot = b.offsetTop + b.offsetHeight;
+		if (top < t.scrollTop) t.scrollTop = top - 8; else if (bot > t.scrollTop + t.clientHeight) t.scrollTop = bot - t.clientHeight + 8;
+	}
+}
+let tocT = 0;  // a timer, not requestAnimationFrame: that never fires in a tab that is not drawn
+window.addEventListener("scroll", () => { if (!tocT) tocT = setTimeout(() => { tocT = 0; markToc(); }, 60); }, { passive: true });
+// Thesis bookmarks carry the title only ("Machine-Learned Interatomic Potentials"): the number comes
+// from the heading line on the page ("2.4 Machine-Learned ..."), a chapter's from "Chapter 2" just
+// above its title, or else from its first numbered section. Runs after the pages are shown.
+const norm = s => s.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]/g, "");
+async function numberToc(pdf) {
+	if (!S.toc || !S.toc.length) return;
+	let changed = false;
+	for (const e of S.toc) {
+		if (e.no) continue;
+		const p = S.pages[e.page];
+		try { if (!p.text) p.text = (await p.page.getTextContent()).items.filter(it => it.str.trim()); } catch (e2) { continue; }
+		if (pdf !== S.pdf) return;
+		// Rows of text below the destination (within 200 pt), top first.
+		const top = e.top ?? (p.page.view[3] + 1), rows = [];
+		for (const it of p.text) {
+			const y = it.transform[5];
+			if (y > top + 4 || y < top - 200) continue;
+			let r = rows.find(r => Math.abs(r.y - y) < 3); if (!r) rows.push(r = { y, items: [] });
+			r.items.push(it);
+		}
+		rows.sort((a, b) => b.y - a.y);
+		const key = norm(e.title).slice(0, 14);
+		for (let i = 0; i < rows.length; i++) {
+			const txt = rows[i].items.sort((a, b) => a.transform[4] - b.transform[4]).map(it => it.str).join(" ");
+			if (!key || !norm(txt).includes(key)) continue;
+			const m = txt.match(NUM_RE);
+			if (m && norm(txt.slice(m[0].length)).startsWith(key.slice(0, 6))) e.no = m[1];
+			else for (let j = i - 1; j >= 0 && !e.no; j--) { const c = rows[j].items.map(it => it.str).join(" ").match(/^\s*(?:Chapter|Appendix)\s+(\d+|[A-Z])\b/i); if (c) e.no = c[1]; }
+			break;
+		}
+		if (e.no) changed = true;
+	}
+	// A chapter still without a number takes it from its first numbered section ("2.1" → "2").
+	S.toc.forEach((e, i) => {
+		if (e.no || e.depth) return;
+		const kid = S.toc.slice(i + 1).find(k => !k.depth || k.no);
+		if (kid && kid.depth && /\./.test(kid.no)) { e.no = kid.no.split(".")[0]; changed = true; }
+	});
+	if (changed && pdf === S.pdf) renderToc();
+}
+$("#tocBtn").onclick = () => { document.body.classList.toggle("showtoc"); markToc(); };
+function updTocFold() {
+	const f = document.body.classList.contains("tocfold"), b = $("#tocFold");
+	b.textContent = f ? "»" : "«";
+	b.title = f ? "Show the contents" : "Fold the contents away to the side";
+}
+document.body.classList.toggle("tocfold", !!store.get("fr-toc-folded", false));
+$("#tocFold").onclick = () => { store.set("fr-toc-folded", document.body.classList.toggle("tocfold")); updTocFold(); updHbar(); markToc(); };
+updTocFold();
 
 // Links in the PDF (hyperref \href, e.g. https://doi.org/...): a left click pins as everywhere else,
 // a right click opens the link in a new browser tab. Only http(s).
@@ -1090,7 +1241,8 @@ function showHelp() {
 			<li><b>Mic check</b>: the bars in the top bar move when the mic hears you. Click them to pick another input. A note silent for 3 s turns red. After ${SLEEP_MIN} idle minutes the mic is released (no orange dot); the next note wakes it.</li>
 			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you. While a round has notes, the project's build guard also refuses to rebuild, so edits made meanwhile wait: once the round is finished (or has no notes), <b>⟳ Rebuild PDF</b> appears whenever the sources have changed since the PDF was built. It runs latexmk in the PDF's project, shows errors in a message, and the new PDF reloads itself.</li>
 			<li><b>Links</b> in the PDF (a DOI, a URL): right-click opens them in a new tab. A left click pins as usual.</li>
-			<li><b>Notes list</b>: » at its top folds it to the side, « opens it again.</li></ul>`;
+			<li><b>Notes list</b>: » at its top folds it to the side, « opens it again.</li>
+			<li><b>Contents</b> (long PDFs with bookmarks, on the left): click a heading to jump to it. « folds it away, » opens it again.</li></ul>`;
 		const t = body.querySelector("#keys");
 		for (const [k, a] of Object.entries(ACTIONS)) {
 			const tr = document.createElement("tr");
