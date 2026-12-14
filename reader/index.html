@@ -374,12 +374,14 @@ async function loadPdf(opts = {}) {
 	$("#docname").title = "Show in Finder\n" + (st.pdf_path || "");
 	$("#sess").textContent = st.session;
 	S.notes = st.notes; S.sel.clear();
+	const newDoc = st.pdf_path !== S.pdfPath;
 	S.pdfPath = st.pdf_path; S.sig = sigOf(st); S.pendingSig = null;
 	const v = opts.latest ? st.pdf_mtime : (st.shown_mtime ?? st.pdf_mtime);
 	S.shown = v;
 	S.pdf = await pdfjsLib.getDocument({ url: U("/doc.pdf?v=" + v + "&t=" + Date.now()) }).promise;
 	S.pages = [];
 	for (let i = 1; i <= S.pdf.numPages; i++) S.pages.push({ num: i, page: await S.pdf.getPage(i), text: null });
+	if (newDoc) openTocFor(S.pdfPath);  // a rebuild of the same PDF keeps the pane as it was
 	await buildToc();  // before fitScale: the contents column takes width from the pages
 	if (!S.scale) S.scale = defaultScale();
 	await render();
@@ -726,7 +728,7 @@ function gotoToc(e) {
 	const p = S.pages[e.page]; if (!p || !p.el) return;
 	const hh = document.querySelector("header").offsetHeight;
 	window.scrollTo({ top: p.el.getBoundingClientRect().top + window.scrollY + tocY(e) - hh - 8, behavior: "instant" });
-	document.body.classList.remove("showtoc");
+	if (NARROW.matches) { document.body.classList.remove("showtoc"); tocClosed(true); }
 	markToc(e);
 }
 // Mark the heading being read: the last one above a line just under the header.
@@ -785,14 +787,26 @@ async function numberToc(pdf) {
 	});
 	if (changed && pdf === S.pdf) renderToc();
 }
-$("#tocBtn").onclick = () => { document.body.classList.toggle("showtoc"); markToc(); };
+// Open when a PDF is opened in a tab, since that is when it is wanted: the column on a wide screen, the
+// overlay behind ☰ Contents on a narrow one. A close is remembered for this tab and PDF only
+// (sessionStorage), so a rebuild or a reload of the page keeps it closed and the next PDF opens it again.
+const NARROW = matchMedia("(max-width:1000px)");
+function tocKey(path) { return "fr-toc-closed:" + TAB + ":" + path; }
+function tocClosed(v) { try { sessionStorage.setItem(tocKey(S.pdfPath), v ? "1" : "0"); } catch (e) {} }
+function openTocFor(path) {
+	let closed = false;
+	try { closed = sessionStorage.getItem(tocKey(path)) === "1"; } catch (e) {}
+	document.body.classList.toggle("tocfold", closed);
+	document.body.classList.toggle("showtoc", !closed);
+	updTocFold(); updHbar();
+}
+$("#tocBtn").onclick = () => { const on = document.body.classList.toggle("showtoc"); document.body.classList.toggle("tocfold", !on); tocClosed(!on); updTocFold(); markToc(); };
 function updTocFold() {
 	const f = document.body.classList.contains("tocfold"), b = $("#tocFold");
 	b.textContent = f ? "»" : "«";
 	b.title = f ? "Show the contents" : "Fold the contents away to the side";
 }
-document.body.classList.toggle("tocfold", !!store.get("fr-toc-folded", false));
-$("#tocFold").onclick = () => { store.set("fr-toc-folded", document.body.classList.toggle("tocfold")); updTocFold(); updHbar(); markToc(); };
+$("#tocFold").onclick = () => { const f = document.body.classList.toggle("tocfold"); document.body.classList.toggle("showtoc", !f); tocClosed(f); updTocFold(); updHbar(); markToc(); };
 updTocFold();
 
 // Links in the PDF (hyperref \href, e.g. https://doi.org/...): a left click pins as everywhere else,
@@ -1273,7 +1287,7 @@ function showHelp() {
 			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you. While a round has notes, the project's build guard also refuses to rebuild, so edits made meanwhile wait: once the round is finished (or has no notes), <b>⟳ Rebuild PDF</b> appears whenever the sources have changed since the PDF was built. It runs latexmk in the PDF's project, shows errors in a message, and the new PDF reloads itself.</li>
 			<li><b>Links</b> in the PDF (a DOI, a URL): right-click opens them in a new tab. A left click pins as usual.</li>
 			<li><b>Notes list</b>: » at its top folds it to the side, « opens it again.</li>
-			<li><b>Contents</b> (long PDFs with bookmarks, on the left): click a heading to jump to it. « folds it away, » opens it again.</li></ul>`;
+			<li><b>Contents</b> (long PDFs with bookmarks, on the left): click a heading to jump to it. It opens with each new PDF; « folds it away (kept through rebuilds), » opens it again.</li></ul>`;
 		const t = body.querySelector("#keys");
 		for (const [k, a] of Object.entries(ACTIONS)) {
 			const tr = document.createElement("tr");
