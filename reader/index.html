@@ -381,7 +381,7 @@ async function loadPdf(opts = {}) {
 	S.pages = [];
 	for (let i = 1; i <= S.pdf.numPages; i++) S.pages.push({ num: i, page: await S.pdf.getPage(i), text: null });
 	await buildToc();  // before fitScale: the contents column takes width from the pages
-	if (!S.scale) S.scale = fitScale();
+	if (!S.scale) S.scale = defaultScale();
 	await render();
 	numberToc(S.pdf);
 	renderList(); updateMicUi();
@@ -401,6 +401,11 @@ $("#newver").onclick = async () => {
 	await loadKeepScroll({ latest: true });
 	toast("New version loaded");
 };
+// A newly opened PDF: an A4 page (portrait, the thesis and nearly everything else) opens at 150%, the size
+// that reads best on the Mac; anything else fits the width. Cmd 0 or the % button still fits the width.
+const A4 = [595.28, 841.89], A4_SCALE = 1.5;
+function isA4(page) { const [x0, y0, x1, y1] = page.view, rot = (page.rotate || 0) % 180, w = rot ? y1 - y0 : x1 - x0, h = rot ? x1 - x0 : y1 - y0; return Math.abs(w - A4[0]) < 3 && Math.abs(h - A4[1]) < 3; }
+function defaultScale() { return isA4(S.pages[0].page) ? A4_SCALE : fitScale(); }
 // Fit page + gutter into the space left of the sidebar. 0.3: wide pages (photo-book spreads) must fit.
 function fitScale() { const w = $("#pages").clientWidth - 40, pw = S.pages[0].page.view[2]; return Math.max(0.3, Math.min(1.6, (w - GUTTER) / pw)); }
 async function reloadPdf() { await finish({ force: true }); await loadPdf(); }
@@ -833,15 +838,41 @@ async function textAt(p, xbp, ybp) {
 
 // ---------- pins: a small dot on the text, the number in the margin ----------
 function newId() { return "n" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
+// Where each margin number sits: its arrow at the height of its own pin, whatever order the notes were
+// made in (the numbers stay in creation order). Pins closer than one badge apart are stacked in page order,
+// the stack centred on their pins and pushed down only if it would leave the top of the page.
+const BADGE_H = 22, ARROW_DY = 10;  // a badge's height with its gap; its arrow sits this far below its top
+function badgeTops() {
+	const byPage = {}, tops = {};
+	roots().forEach((n, i) => { if (n.kind === "anchored") (byPage[n.page] = byPage[n.page] || []).push({ id: n.id, i, want: n.y * S.scale - ARROW_DY }); });
+	for (const list of Object.values(byPage)) {
+		list.sort((a, b) => a.want - b.want || a.i - b.i);
+		// Merge overlapping neighbours into blocks, each placed at the mean of what its members want.
+		const blocks = [];
+		for (const it of list) {
+			blocks.push({ items: [it], sum: it.want });
+			while (blocks.length > 1) {
+				const b = blocks[blocks.length - 1], a = blocks[blocks.length - 2];
+				if (top(a) + a.items.length * BADGE_H <= top(b)) break;
+				a.items.push(...b.items); a.sum += b.sum; blocks.pop();
+			}
+		}
+		let floor = -ARROW_DY;
+		for (const b of blocks) { const t = Math.max(top(b), floor); b.items.forEach((it, k) => tops[it.id] = t + k * BADGE_H); floor = t + b.items.length * BADGE_H; }
+	}
+	return tops;
+	// A block's top: its members sit BADGE_H apart, so the k-th wants top + k*BADGE_H.
+	function top(b) { const n = b.items.length; return b.sum / n - BADGE_H * (n - 1) / 2; }
+}
 function drawPins() {
 	document.querySelectorAll(".dot:not(.live),.pinbar").forEach(e => e.remove());
-	const lastY = {};
+	const tops = badgeTops();
 	roots().forEach((n, i) => {
 		if (n.kind !== "anchored") return;
 		const p = S.pages[n.page - 1]; if (!p || !p.el) return;
 		const x = n.x * S.scale, y = n.y * S.scale;
 		const d = document.createElement("div"); d.className = "dot"; d.dataset.id = n.id; d.style.left = x + "px"; d.style.top = y + "px"; p.el.appendChild(d);
-		let by = y - 10; if (lastY[n.page] !== undefined && by < lastY[n.page] + 22) by = lastY[n.page] + 22; lastY[n.page] = by;
+		const by = tops[n.id];
 		const bar = document.createElement("div"); bar.className = "pinbar"; bar.style.left = (p.vp.width + 10) + "px"; bar.style.top = by + "px";
 		const b = document.createElement("div"); b.className = "badge"; b.dataset.id = n.id; b.textContent = i + 1;
 		b.title = (n.source ? `${n.source.file}:${n.source.line}\n` : "") + [n, ...adds(n)].map(m => m.transcript || m.typed || (m.audio ? "(audio)" : "")).join("\n+ ");
@@ -1236,7 +1267,7 @@ function showHelp() {
 			<li><b>Play back</b>: ▶ beside its number in the margin or in the list (it turns into ⏸ Pause while playing), or open the note.</li>
 			<li><b>Finish round</b> copies a command (<code>/apply-feedback …</code> by default) for you to paste into Claude Code, at once. Clips are transcribed in the background as you go; Claude waits for any that are left.</li>
 			<li><b>Mic off</b>: the amber pill in the middle says so. <b>⌨ General</b> and <b>+ ⌨</b> never record, whatever the mic does (for pasting). In a recording note, <b>🔇 Text only</b> drops the recording. A note with nothing typed and nothing heard is not saved: it shakes and waits.</li>
-			<li><b>Find</b>: Cmd+F (the browser's own search) works on the PDF text. <b>Zoom</b>: pinch, Cmd + / Cmd −, or the buttons; the % button (or Cmd 0) fits the width.</li>
+			<li><b>Find</b>: Cmd+F (the browser's own search) works on the PDF text. <b>Zoom</b>: an A4 PDF opens at 150%, anything else fits the width. Pinch, Cmd + / Cmd −, or the buttons; the % button (or Cmd 0) fits the width.</li>
 			<li><b>Tabs</b>: each tab is its own document and round. Opening another PDF from a tab with notes opens a new tab, so nothing is hidden.</li>
 			<li><b>Mic check</b>: the bars in the top bar move when the mic hears you. Click them to pick another input. A note silent for 3 s turns red. After ${SLEEP_MIN} idle minutes the mic is released (no orange dot); the next note wakes it.</li>
 			<li>The PDF <b>reloads itself</b> when it is rebuilt, unless this round has notes: then a banner says a new version is ready, and it loads when you finish the round (or click the banner). Pins never move under you. While a round has notes, the project's build guard also refuses to rebuild, so edits made meanwhile wait: once the round is finished (or has no notes), <b>⟳ Rebuild PDF</b> appears whenever the sources have changed since the PDF was built. It runs latexmk in the PDF's project, shows errors in a message, and the new PDF reloads itself.</li>
