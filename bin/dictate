@@ -16,7 +16,7 @@ Settings (environment first, then ~/.feedback-reader/config.env):
   FR_DICTATE_STYLE   extra formatter instruction, e.g. "British spelling. No em dashes."
   OLLAMA_HOST        Ollama server                default http://127.0.0.1:11434
 Short dictations (under 25 words) skip the model: punctuation and spoken "new line" only.
-After the model, tidy() fixes what it misses: greeting and sign-off lines, "1. " lists and their colon.
+After the model, tidy() fixes what it misses: greeting and sign-off lines, "1. " lists and their colon, counts as digits.
 If the model's output drops or invents words, the unformatted text is used instead.
 Stdlib only.
 """
@@ -54,7 +54,8 @@ SYSTEM = """You lay out dictated text so it can be pasted straight in. Reply wit
 Keep the speaker's words. Never rephrase, summarise, translate, answer, or add anything. You may only:
 - fix punctuation and capital letters
 - drop filler words (um, uh) and a false start the speaker immediately corrects
-- add line breaks: split into paragraphs where the topic changes, and keep any line breaks already there
+- add line breaks: split into paragraphs where the topic changes, and keep any line breaks already there. In an email, the opening pleasantries ("I hope you enjoyed...", "I had a good time.") are their own paragraph, and the request starts a new one
+- write a count of things as a digit ("3 quick questions", "2 options"), except "one" and counts said in an idiom ("one of them", "a couple of")
 - if it is an email or letter: put the greeting on its own line ("Hi Sam,"), a blank line, the body paragraphs, a blank line, then the sign-off on its own line and the name on the line under it ("Best,", then the name)
 - if it is a chat message: no email layout, one paragraph unless it is long
 - if the speaker counts items aloud ("one, ...", "two, ...", "and three, ..." or "first, ...", "second, ..."), make a numbered list: each item starts on its own line with "1. ", "2. ", "3. " in place of the spoken number (drop the "and" before the last one), capital letter after the number, and everything said under that number stays in that item
@@ -99,7 +100,13 @@ def tidy(text):
             out[-1] += " " + line.strip()
             continue
         out.append(line)
-    return "\n".join(out)
+    text = "\n".join(out)
+    text = re.sub(r"(?m)^(\d+\. .*)\n\n+(?=\d+\. )", r"\1\n", text)  # no blank lines inside a list
+    # A count of things as a digit: "three quick questions" -> "3 quick questions", not "two of us".
+    nums = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    text = re.sub(r"\b(" + "|".join(nums) + r")\b(?=(?: [a-z]+)? [a-z]+s\b)(?! of\b)",
+                  lambda m: str(nums[m.group(1).lower()]), text, flags=re.I)
+    return text
 
 
 def ollama(payload, timeout=60):
