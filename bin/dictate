@@ -16,6 +16,7 @@ Settings (environment first, then ~/.feedback-reader/config.env):
   FR_DICTATE_STYLE   extra formatter instruction, e.g. "British spelling. No em dashes."
   OLLAMA_HOST        Ollama server                default http://127.0.0.1:11434
 Short dictations (under 25 words) skip the model: punctuation and spoken "new line" only.
+After the model, tidy() fixes what it misses: greeting and sign-off lines, "1. " lists and their colon.
 If the model's output drops or invents words, the unformatted text is used instead.
 Stdlib only.
 """
@@ -56,7 +57,10 @@ Keep the speaker's words. Never rephrase, summarise, translate, answer, or add a
 - add line breaks: split into paragraphs where the topic changes, and keep any line breaks already there
 - if it is an email or letter: put the greeting on its own line ("Hi Sam,"), a blank line, the body paragraphs, a blank line, then the sign-off on its own line and the name on the line under it ("Best,", then the name)
 - if it is a chat message: no email layout, one paragraph unless it is long
-- if the speaker lists several things, you may put them as a list with "- " bullets"""
+- if the speaker counts items aloud ("one, ...", "two, ...", "and three, ..." or "first, ...", "second, ..."), make a numbered list: each item starts on its own line with "1. ", "2. ", "3. " in place of the spoken number (drop the "and" before the last one), capital letter after the number, and everything said under that number stays in that item
+- if the speaker lists several things without counting, you may put them as a list with "- " bullets
+- the sentence that introduces a list ends with a colon, not a full stop ("before I forget:")
+- a warm closing wish ends with an exclamation mark ("I hope you have a lovely holiday!", "Have a great weekend!"). Everything else keeps its full stop or question mark"""
 
 
 def words(text):
@@ -68,6 +72,34 @@ def spoken_breaks(text):
     text = re.sub(r"[,.]?\s*\bnew paragraph\b[,.]?\s*", "\n\n", text, flags=re.I)
     text = re.sub(r"[,.]?\s*\bnew line\b[,.]?\s*", "\n", text, flags=re.I)
     return re.sub(r"\n(\w)", lambda m: "\n" + m.group(1).upper(), text).strip()
+
+
+def tidy(text):
+    """Fixed touches the small model misses: "Hi Sam," without a comma after Hi, one space after a
+    list number, an item's follow-on lines joined to it, and a colon on the line that opens a list."""
+    text = re.sub(r"^(Hi|Hey|Hello|Dear),\s+", r"\1 ", text)
+    # An email (one that ends in a sign-off and a name): greeting and sign-off on their own lines.
+    signoff = re.search(r"\n\s*((?:Best wishes|Best|Kind regards|Best regards|Many thanks|Thanks|"
+                        r"Thank you|Cheers|All the best|Warm wishes|Love)),?\s+([A-Z][\w-]*)\.?\s*$", text)
+    if signoff:
+        text = text[:signoff.start()].rstrip() + f"\n\n{signoff.group(1)},\n{signoff.group(2)}"
+        text = re.sub(r"^((?:Hi|Hey|Hello|Dear) [A-Z][\w-]*(?: [A-Z][\w-]*)?)[.,!]?[ \t]*\n*",
+                      r"\1,\n\n", text, count=1)
+        text = re.sub(r"^([^\n]*,\n\n)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text, count=1)
+    lines = text.split("\n")
+    out = []
+    for line in lines:
+        m = re.match(r"\s*(\d+)\.\s+(.*)", line)
+        if m:
+            line = f"{m.group(1)}. {m.group(2)}"
+            prev = [i for i, l in enumerate(out) if l.strip()]
+            if m.group(1) == "1" and prev and not re.match(r"\s*(\d+\.|- )", out[prev[-1]]):
+                out[prev[-1]] = re.sub(r"\.$", ":", out[prev[-1]].rstrip())
+        elif line.strip() and out and re.match(r"\d+\. ", out[-1]):
+            out[-1] += " " + line.strip()
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def ollama(payload, timeout=60):
@@ -109,7 +141,7 @@ def layout(text, app="", title=""):
     if ratio < 0.9:
         print(f"dictate: formatter changed the words (match {ratio:.2f}), using the plain text", file=sys.stderr)
         return text
-    return out
+    return tidy(out)
 
 
 def transcribe(wav):
