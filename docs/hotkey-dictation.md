@@ -26,6 +26,14 @@ Settings, in the environment or `~/.feedback-reader/config.env`: `FR_DICTATE_MOD
 `gemma3:4b`, `none` for no layout), `FR_DICTATE_LANG` (default `en`), `FR_DICTATE_STYLE` (one line
 of house style for the layout model, e.g. `British spelling.`).
 
+Learning from corrections: `FR_DICTATE_RULES` (default `~/.feedback-reader/dictate-rules.md`) holds
+layout rules, one per `- ` line, added to the model's instructions. `dictate learn < final.txt`
+pairs the last dictation (kept in `~/.feedback-reader/dictate/last.json`) with the version you
+actually sent, in `FR_DICTATE_CORRECTIONS` (default `~/.feedback-reader/dictate-corrections.jsonl`).
+`dictate eval --show` lays every stored transcript out again with today's rules and scores it
+against your version, so a new rule can be kept only if the score holds. While it runs, `dictate
+wav` prints `dictate: stage format` on stderr when the layout model starts, for a status display.
+
 Try it without a hotkey:
 
 ```bash

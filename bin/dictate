@@ -8,6 +8,8 @@ this and pastes at the cursor.
     dictate warm                                   load the formatting model (call when recording starts)
     dictate wav <16kHz-mono.wav> [--app NAME] [--title TITLE] [--raw]
     dictate format [--app NAME] [--title TITLE] < text
+    dictate learn < corrected                      store the final version of the last dictation
+    dictate eval [--last N] [--show]               re-run the layout on stored corrections, score it
 
 Settings (environment first, then ~/.feedback-reader/config.env):
   FR_WHISPER_MODEL   whisper model                default ~/.cache/whisper/ggml-large-v3-turbo.bin
@@ -15,9 +17,14 @@ Settings (environment first, then ~/.feedback-reader/config.env):
   FR_DICTATE_MODEL   Ollama model                 default gemma3:4b ("none": no formatting)
   FR_DICTATE_STYLE   extra formatter instruction, e.g. "British spelling. No em dashes."
   OLLAMA_HOST        Ollama server                default http://127.0.0.1:11434
+  FR_DICTATE_RULES   learned layout rules (markdown, "- " lines are used)  default $FR_HOME/dictate-rules.md
+  FR_DICTATE_CORRECTIONS  corrections log (JSONL)  default $FR_HOME/dictate-corrections.jsonl
 Short dictations (under 25 words) skip the model: punctuation and spoken "new line" only.
 After the model, tidy() fixes what it misses: greeting and sign-off lines, "1. " lists and their colon, counts as digits.
 If the model's output drops or invents words, the unformatted text is used instead.
+`wav` reports its stage on stderr ("dictate: stage format" when the layout model starts) and
+keeps the last dictation in $FR_HOME/dictate/last.json, so `learn` can pair it with the version
+that was actually sent. `eval` is the test a change to the rules or to tidy() must pass.
 Stdlib only.
 """
 import argparse
@@ -46,6 +53,10 @@ HOST = (setting("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
 if not HOST.startswith("http"):
     HOST = "http://" + HOST
 WHISPER_MODEL = Path(setting("FR_WHISPER_MODEL") or Path.home() / ".cache/whisper/ggml-large-v3-turbo.bin").expanduser()
+FR_HOME = Path(setting("FR_HOME") or Path.home() / ".feedback-reader").expanduser()
+LAST = FR_HOME / "dictate" / "last.json"
+RULES = Path(setting("FR_DICTATE_RULES") or FR_HOME / "dictate-rules.md").expanduser()
+CORRECTIONS = Path(setting("FR_DICTATE_CORRECTIONS") or FR_HOME / "dictate-corrections.jsonl").expanduser()
 MIN_WORDS = 25
 FILLERS = {"um", "uh", "erm", "er", "ah", "hmm", "mm"}
 
@@ -125,12 +136,28 @@ def warm():
         print(f"dictate: could not load {MODEL}: {e}", file=sys.stderr)
 
 
+def learned_rules():
+    """The "- " lines of the rules file: layout habits learned from the speaker's corrections."""
+    if not RULES.exists():
+        return []
+    return [l.strip() for l in RULES.read_text().splitlines() if l.startswith("- ")]
+
+
+def system_prompt():
+    system = SYSTEM + (f"\n\nHouse style: {STYLE}" if STYLE else "")
+    rules = learned_rules()
+    if rules:
+        system += "\n\nLearned from the speaker's own corrections, follow these too:\n" + "\n".join(rules)
+    return system
+
+
 def layout(text, app="", title=""):
     text = spoken_breaks(text)
     if MODEL == "none" or len(words(text)) < MIN_WORDS:
         return text
+    print("dictate: stage format", file=sys.stderr, flush=True)
     where = app + (f" (window: {title})" if title else "") if app else "an unknown app"
-    system = SYSTEM + (f"\n\nHouse style: {STYLE}" if STYLE else "")
+    system = system_prompt()
     try:
         t0 = time.time()
         r = ollama({"model": MODEL, "stream": False, "keep_alive": "30m",
@@ -169,6 +196,60 @@ def transcribe(wav):
     return dictation.fix(text, log="hotkey")
 
 
+def remember(raw, out, app, title):
+    LAST.parent.mkdir(parents=True, exist_ok=True)
+    LAST.write_text(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "app": app, "title": title,
+                                "raw": raw, "out": out, "model": MODEL,
+                                "formatted": MODEL != "none" and len(words(spoken_breaks(raw))) >= MIN_WORDS}))
+
+
+def learn(corrected):
+    """Pair the last dictation with the version the speaker kept, for the slow learning loop."""
+    corrected = corrected.strip()
+    if not LAST.exists():
+        sys.exit("dictate: no dictation to correct yet")
+    if not corrected:
+        sys.exit("dictate: empty correction, nothing stored")
+    rec = json.loads(LAST.read_text())
+    if rec.get("learned") == corrected:
+        return print("dictate: already stored", file=sys.stderr)
+    rec.update(corrected=corrected, same=corrected == rec["out"].strip(),
+               learned_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    CORRECTIONS.parent.mkdir(parents=True, exist_ok=True)
+    with CORRECTIONS.open("a") as f:
+        f.write(json.dumps({k: v for k, v in rec.items() if k != "learned"}) + "\n")
+    LAST.write_text(json.dumps({**rec, "learned": corrected}))
+    print(f"dictate: stored ({'unchanged' if rec['same'] else 'corrected'})", file=sys.stderr)
+
+
+def similarity(a, b):
+    """Character-level match, so line breaks, punctuation and capitals count, not just words."""
+    return difflib.SequenceMatcher(None, a.strip(), b.strip(), autojunk=False).ratio()
+
+
+def evaluate(last=30, show=False):
+    """Lay out each stored raw transcript again with today's prompt, rules and tidy(), and score
+    old and new output against the speaker's corrected version. Higher is better, 1 is exact."""
+    if not CORRECTIONS.exists():
+        sys.exit(f"dictate: no corrections yet ({CORRECTIONS})")
+    recs = [json.loads(l) for l in CORRECTIONS.read_text().splitlines() if l.strip()][-last:]
+    old_sum = new_sum = 0.0
+    better = worse = 0
+    for i, r in enumerate(recs, 1):
+        new = layout(r["raw"], r.get("app", ""), r.get("title", ""))
+        old_s, new_s = similarity(r["out"], r["corrected"]), similarity(new, r["corrected"])
+        old_sum, new_sum = old_sum + old_s, new_sum + new_s
+        better += new_s > old_s + 0.005
+        worse += new_s < old_s - 0.005
+        print(f"{i:3} {r['ts'][:16]}  {r.get('app', '')[:14]:14}  then {old_s:.3f}  now {new_s:.3f}")
+        if show and new.strip() != r["corrected"].strip():
+            for l in difflib.unified_diff(new.strip().splitlines(), r["corrected"].strip().splitlines(),
+                                          "now", "corrected", lineterm="", n=1):
+                print("      " + l)
+    n = len(recs)
+    print(f"\n{n} corrections  then {old_sum / n:.3f}  now {new_sum / n:.3f}  better {better}  worse {worse}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -180,15 +261,25 @@ def main():
         p.add_argument("--app", default="")
         p.add_argument("--title", default="")
     w.add_argument("--raw", action="store_true", help="no formatting model")
+    sub.add_parser("learn")
+    e = sub.add_parser("eval")
+    e.add_argument("--last", type=int, default=30)
+    e.add_argument("--show", action="store_true", help="diff each new layout against the correction")
     a = ap.parse_args()
     if a.cmd == "warm":
         warm()
     elif a.cmd == "format":
         sys.stdout.write(layout(sys.stdin.read().strip(), a.app, a.title))
+    elif a.cmd == "learn":
+        learn(sys.stdin.read())
+    elif a.cmd == "eval":
+        evaluate(a.last, a.show)
     else:
         text = transcribe(a.wav)
         if text:
-            sys.stdout.write(spoken_breaks(text) if a.raw else layout(text, a.app, a.title))
+            out = spoken_breaks(text) if a.raw else layout(text, a.app, a.title)
+            remember(text, out, a.app, a.title)
+            sys.stdout.write(out)
 
 
 if __name__ == "__main__":
